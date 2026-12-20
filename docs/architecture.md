@@ -8,25 +8,21 @@ How `oc-go-multi-auth` is built, how the modules interact, and where state lives
 
 ```
 src/
-├── types.ts           # Account, account-file, and rotation-hint types
-├── storage.ts         # Account file reads, locked edits, account fingerprint, rotation hint
-├── accounts.ts        # Add / list / set role / remove, returning display-safe summaries
-├── rotate.ts          # Startup account selection (next enabled after the last-used one)
-├── classification.ts  # Failure classifier shared by every transport
-├── pool.ts            # Account policy: availability, cooldowns, roles, advisory usage, claims, settlement
-├── fetch.ts           # V1 transport: the rotating fetch replay loop
-├── v2-transport.ts    # V2 transport: session hooks for HTTP, WebSocket and retry
-├── destination.ts     # V2 request-destination comparison (origin, path segments, ws/wss)
-├── v2.ts              # V2 setup(): host check, RPC handlers, hook registration, activation
-├── v2-import.ts       # V2 import of Go API keys connected through the host's provider settings
+├── types.ts           # Account roles and the account type
+├── accounts.ts        # Pool membership, credential listing, role store in plugin storage, display summaries
+├── legacy-import.ts   # One-time import of the 1.x account file into OpenCode's credential store
+├── classification.ts  # Failure classifier
+├── pool.ts            # Account policy: membership, availability, cooldowns, roles, advisory usage, claims, settlement
+├── v2-transport.ts    # Session hooks for HTTP, WebSocket and retry
+├── destination.ts     # Request-destination comparison (origin, path segments, ws/wss)
+├── v2.ts              # setupV2(): host check, RPC handlers, import, credential refresh, hook registration
+├── opencode.ts        # Provider id and usage endpoint constants
 ├── rpc.ts             # Portable RPC contract for account management (plain JSON Schema)
-├── runtime.ts         # Startup snapshot for both hosts; writes the rotation hint
 ├── usage.ts           # Usage endpoint parse, per-account collection, report formatting
-├── tui-flows.ts       # Host-neutral /go-accounts and /go-usage flows
-├── tui.ts             # V1 tui() and V2 setup() for the terminal UI
-├── v1-connect.ts      # V1 "Add Go Account" provider-connect method
-├── index.ts           # Default export: V1 server() and V2 setup()
-├── cli.ts             # oc-go-multi-auth command line
+├── tui-flows.ts       # /go-accounts and /go-usage flows
+├── tui.ts             # setup() for the terminal UI
+├── logger.ts          # Plugin log file
+├── index.ts           # Default export: setup(), and the OpenCode 1 server() stub
 └── __tests__/
 ```
 
@@ -34,73 +30,92 @@ Package exports:
 
 | Export | File | Loaded by |
 |---|---|---|
-| `.` | `dist/index.js` | OpenCode 1 (`server()`) and OpenCode 2 (`setup()`) server plugins |
-| `./tui` | `dist/tui.js` | OpenCode 1 (`tui()`) and OpenCode 2 (`setup()`) terminal UI |
+| `.` | `dist/index.js` | OpenCode 2 server plugin (`setup()`); OpenCode 1 calls its `server()` stub |
+| `./tui` | `dist/tui.js` | OpenCode 2 terminal UI (`setup()`) |
 | `./rpc` | `dist/rpc.js` | Any client that wants to call the account RPC; it loads no host code |
 
-None of the entries imports an OpenCode package at runtime; plugin API imports are type-only. That keeps the root and `./tui` loadable on OpenCode 1 without the V2 packages, and the reverse. There is no `./server` export, because OpenCode 1 would prefer it over the package root.
+The package has no `bin`. None of the entries imports an OpenCode package at runtime; plugin API imports are type-only.
 
 ---
 
 ## Shared Account Policy
 
-`pool.ts` owns every decision about which account carries an attempt. Both transports call it, so the business rules exist once:
+`pool.ts` owns every decision about which account carries an attempt:
 
-- **Availability.** An account is available when it is enabled, not auth-blocked, and not inside a cooldown. Expired cooldowns are cleared on read.
-- **Preference.** An available `primary` wins over an available `overage_fallback`. The sticky account is used when it is the preferred available choice.
-- **Advisory usage.** When the only choice is an overage account and some primaries are cooling, a bounded usage lookup (750 ms, cached 5 s) may return to a cooling primary that still reports quota. On V1 each request tries a cooling primary at most once. On V2 the host retries on its own, so the pool remembers which cooling primaries an advisory lease already tried and skips them until they are available again; a failed advisory attempt therefore hands the next retry to the overage account instead of repeating.
-- **Claims.** A lookup result is only a proposal, because awaiting it lets other attempts and settlements run. `claimCandidate()` turns a proposal into a lease in one synchronous step: it rejects an excluded or no-longer-available account and, for an advisory primary, one whose availability generation changed since the lookup or that was already offered in this cooldown, and it marks the advisory attempt only when it succeeds. Two attempts sharing one lookup therefore cannot both take the same primary. V1 keeps its own selection and re-check and does not use claims.
-- **Exclusions.** `firstAvailable()` and `probeCandidate()` accept a set of account indexes to skip. The V2 agent loop passes the accounts its own failed attempts used (see Retry); a probe ignores the set only when every enabled account is in it.
-- **Leases and settlement.** A lease records the account index, the account's availability generation, and a request generation. A success or penalty settles only while the generation is unchanged, and advances it. A penalty reports whether it was `applied`, `covered` (the lease was stale only because another attempt already recorded an equal or stronger penalty for the account), or `superseded` (a newer outcome replaced it). Only the newest successful request may move the sticky account. A late result therefore cannot overwrite a newer one.
+- **Membership.** `reconcile()` replaces the member list with a fresh credential listing, sorted by credential id. A member whose id and key are unchanged keeps its state (block, cooldown, generation) and takes the new role and label. A new id, or an id whose key value changed, starts fresh. It returns the members that left, so their `needs_auth` status can be cleared.
+- **Suspension.** `suspend()` marks the pool unlisted after a failed credential read. Every member keeps its state, but `firstAvailable()`, `probeCandidate()` and `claimCandidate()` select nothing and `enabled` is false until the next `reconcile()`.
+- **Order.** Selection walks the members as a ring in credential-id order, starting at the sticky account. OpenCode's credential ids are ascending, so the ring follows the order in which keys were stored, and renaming or activating a key never reorders it.
+- **Availability.** An account is available when its role is not `disabled`, it is not auth-blocked, and it is not inside a cooldown. Expired cooldowns are cleared on read.
+- **Preference.** An available `primary` wins over an available `overage_fallback`. The sticky account is used when it is the preferred available choice. OpenCode's active credential becomes the sticky account at start and whenever the user switches it, unless its role is `disabled`. Without a usable active credential, the sticky account is the first `primary` in id order, or the first account that is not disabled.
+- **Advisory usage.** When the only choice is an overage account and some primaries are cooling, a bounded usage lookup (750 ms, cached 5 s) may return to a cooling primary that still reports quota. OpenCode retries on its own, so the pool remembers which cooling primaries an advisory lease already tried and skips them until they are available again; a failed advisory attempt therefore hands the next retry to the overage account instead of repeating.
+- **Claims.** A lookup result is only a proposal, because awaiting it lets other attempts and settlements run. `claimCandidate()` turns a proposal into a lease in one synchronous step: it rejects an account that left the pool, an excluded or no-longer-available account and, for an advisory primary, one whose availability generation changed since the lookup or that was already offered in this cooldown, and it marks the advisory attempt only when it succeeds. Two attempts sharing one lookup therefore cannot both take the same primary.
+- **Exclusions.** `firstAvailable()` and `probeCandidate()` accept a set of credential ids to skip. The agent loop passes the accounts its own failed attempts used (see Retry); a probe ignores the set only when every account that is not disabled is in it.
+- **Leases and settlement.** A lease records the member, its credential id, the account's availability generation, and a request generation. A success or penalty settles only while the lease's member is still in the pool and its generation is unchanged, and it advances the generation. A lease whose credential was removed or whose key changed therefore settles nothing. Only the newest successful request may move the sticky account, and a request started before the user switched the active credential cannot move it back. A late result therefore cannot overwrite a newer one.
 - **Lifecycle.** `dispose()` aborts in-flight usage lookups and makes later settlements no-ops.
 
 `classification.ts` turns a response, a decoded error body, or a parsed WebSocket frame into `auth`, `quota` (with a cooldown), `overload`, or nothing. Bodies are read from a clone, capped at 64 KiB and one second; 2xx bodies are never cloned. See [quota-rotation.md](./quota-rotation.md) for the signal list.
 
 ---
 
-## OpenCode 1 Data Flow
+## Setup
 
-```
-1. OpenCode starts; opencode-go has a stored key, so the auth loader runs
-2. runtime.ts reads the account file and the rotation hint
-3. selectAccount() picks the next enabled account after the last-used one
-4. the rotation hint is written; the account file is not
-5. createRotatingFetch() wraps the host fetch with an account pool
-6. the loader returns { apiKey: "", fetch }
-```
+On OpenCode 1, the root export's `server()` stub writes `oc-go-multi-auth 2.x requires OpenCode 2; pin oc-go-multi-auth@1 for OpenCode 1` to the plugin log once per process and returns no hooks.
 
-The rotating fetch replays one logical request across accounts: it sets `Authorization: Bearer <key>`, classifies the response, settles a penalty, and tries the next preferred account, waiting for the earliest cooldown when every account is cooling. A successful replacement becomes sticky and is written to the rotation hint, mapped to the current account file by API key and `addedAt`.
+On OpenCode 2, `setupV2()` first checks the host. It throws `oc-go-multi-auth requires OpenCode >=2.6.3 <3 (<cause>)` when:
 
-The V1 auth hook offers two methods. The first is OpenCode's stock single-key method (`{ type: "api", label: "Go API key" }`), which the host handles without calling the plugin. The second, **Add Go Account** (`v1-connect.ts`), adds a pool account and connects OpenCode Go with the same key. OpenCode 1 calls plugin code over HTTP only for OAuth-shaped methods, so this method uses the OAuth shape: `authorize()` validates the prompts and writes nothing, and the immediate `auto` callback adds the account through `accounts.ts` and returns `{ type: "success", key }`, which the host stores as its `opencode-go` API credential. Each authorization saves at most once, however many times its callback runs. The loader still writes nothing. Pool accounts can also be managed with `/go-accounts` or the CLI.
+- `ctx.app.version` is outside `>=2.6.3 <3`; the cause is `OpenCode <version>`. Development builds that report `0.0.0-*` skip the version check;
+- any of these host APIs is missing; the cause is `missing plugin APIs`: `session.hook`, `rpc.register`, `provider.get`, `event.subscribe`, `integration.get`, `integration.connection.active`, `integration.connection.resolve`, `integration.connection.status`, `integration.connect.key`, `credential.activate`, `storage.get`, `storage.set`.
+
+On a supported host, setup runs these steps in order:
+
+1. awaits the one-time 1.x import (see [1.x import](#1x-import)); a held lock adds at most two seconds;
+2. reads the credential pool (see [Credential pool](#credential-pool)); a failed read leaves the pool suspended and does not stop setup;
+3. registers the account RPC (`rpc.ts`, handlers in `v2.ts`), so no account edit can run before the import and the first read;
+4. registers five session hooks scoped to provider `opencode-go`: `http.request`, `http.response`, `experimental.ws.handshake`, `experimental.ws.receive`, and `retry`;
+5. subscribes to the host's event stream for credential changes and for session ends, so a finished session's state can be dropped;
+6. reads the credential pool again, to catch a change between the first read and the subscription.
+
+Several plugin instances in one server, such as one per location, share one pool and one serialized refresh queue. Provider authorization and transport state stay per instance. The cleanup function stops the event subscription, disposes the transport (aborting session scopes and clearing its maps), removes its location from the shared rotation, and disposes every registration. Removing the location forgets the `needs_auth` statuses recorded for it, so no later status write goes to it. A refresh that the closing location queued, or requests after it closed (for example after a role edit it started), runs through a location that is still open, so the edit applies in the other open locations. A read the closing location started is discarded when it finishes. The other instances keep rotating. The last instance to stop disposes the shared pool and waits for pending refreshes and status writes.
 
 ---
 
-## OpenCode 2 Data Flow
+## Credential Pool
 
-`setup()` first checks the host. The OpenCode 1 preview loader also calls `setup()` with a smaller context; that context is recognised and skipped with a log entry, because `server()` already covers OpenCode 1. A V2 host older than 2.0.28, or one without session hooks, RPC, provider lookup, or key connections, fails setup with an error naming the supported range.
+OpenCode's credential store is the system of record. `readAccounts()` in `accounts.ts` lists the `opencode-go` integration with `ctx.integration.get()` and keeps only pool members (`isPoolMember()`): connections of type `credential` with method `key` and no shared identity. Environment connections such as `OPENCODE_API_KEY` have type `env` and are never members. Each member is resolved individually with `ctx.integration.connection.resolve()`, so a non-member is never resolved; a value that is not a key, is empty, or contains a line break is skipped. The active connection comes from `ctx.integration.connection.active()` and counts only when it is a member.
 
-On a supported host, setup:
+Each account is identified by its credential id; its label is OpenCode's name for the credential, with whitespace collapsed. An empty label, or one that contains any member's key, is replaced with "OpenCode Go".
 
-1. registers the account RPC (`rpc.ts`, handlers in `v2.ts`);
-2. loads the startup snapshot, then starts the credential importer (see [Credential import](#credential-import)); with no enabled account it stops here and rotation starts after a restart;
-3. registers five session hooks scoped to provider `opencode-go`: `http.request`, `http.response`, `experimental.ws.handshake`, `experimental.ws.receive`, and `retry`, and subscribes to the host's event stream so a finished session's state can be dropped;
-4. connects the first eligible pool key to the `opencode-go` integration when the provider is still bound to that integration and the integration has no active connection. An existing connection is never replaced, and a failure is logged without stopping rotation.
+The plugin keeps only its own metadata in OpenCode's plugin storage (`ctx.storage`):
 
-The cleanup function stops the event subscriptions, disposes the transport (aborting session scopes and clearing its maps and the pool), waits for an import already admitted, and disposes every registration.
+- `role:<credential id>`: `primary`, `overage_fallback`, or `disabled`. A credential with no entry is `primary` once the `legacy-import` marker exists, and `disabled` before that, because it may be an imported key whose role the import has not saved yet; `readAccounts()` logs `Go credentials without a role stay disabled until the 1.x account import completes` once per process in that case. Any other stored value is read as `disabled` and logged as `invalid account role`;
+- `legacy-import`: the 1.x import marker, `{ version: 1, completedAt }`;
+- `legacy-import-prior-active`: `{ id }`, the credential that was active before the 1.x import first added a key (`null` when no stored credential was active; see [1.x import](#1x-import)). The import deletes it after completing.
 
-### Credential import
+The plugin re-reads the credentials on `credential.updated` and `credential.switched` events for `opencode-go` (and on `credential.updated` events that name no integration), and at each RPC call. Reads run one at a time; requests that arrive during a read collapse into one more read. A new credential joins the pool for the next attempt, a removed one is dropped immediately, and a role written through the RPC applies to the next attempt. A read fails when the listing fails or when any one member's key or stored role cannot be read (logged as `Go credential or role could not be read`), because a partial listing would drop that member's state. The plugin then suspends the pool and, when the previous read succeeded, logs `rotation inactive` ("OpenCode Go connections could not be listed"); repeated failures are not logged again until a read has succeeded. While suspended, requests keep OpenCode's own credential, so a key the plugin can no longer confirm is never reused, and a credential that may still exist is not treated as removed. Members keep their blocks and cooldowns and connections keep their `needs_auth` status. While the pool is suspended, the `http.request` and `experimental.ws.handshake` hooks start a background read at most once every 10 seconds, without waiting for it. The next successful read reconciles the pool and resumes rotation; until then the RPC methods report "Could not list OpenCode Go credentials." When the pool has no account that is not disabled, the plugin logs `rotation inactive` ("no enabled OpenCode Go key credentials") and the hooks leave requests alone.
 
-`watchCredentialImports()` in `v2-import.ts` adds Go API keys that the host connects after setup to the account file. The pool snapshot is loaded before it starts, so an imported key reaches rotation only after a restart.
+The plugin never activates a credential while rotating, so OpenCode's active credential stays what the user chose. When a key is rejected (HTTP 401, or a body that reports an invalid key or failed authentication), the plugin calls `ctx.integration.connection.status()` with status `needs_auth` and the message "OpenCode Go rejected this API key. Add a new key in OpenCode's provider settings, then remove this one.", because OpenCode cannot change a stored credential's key, so OpenCode's own provider UI shows the state. It clears that status when a request with the key succeeds, or when the credential leaves the pool or its key changes. OpenCode keeps connection statuses in memory only, so a server restart clears them. It keeps them per location, so the plugin records, for each credential, every location (plugin context) that set the status or found it during a read, and a clear is written in each of them. Status writes run in order without delaying a request, and a failed write is logged as `Go connection status update failed`.
 
-1. It lists the `opencode-go` integration with `ctx.integration.get()` and records every credential id it sees, of every method. These ids are never imported. If this listing fails, the importer logs `account import unavailable` and does nothing for the rest of the process; it does not treat the failure as an empty list, which would import every stored key.
-2. It subscribes to `ctx.event.subscribe()` and lists the integration once more, to catch a credential created between the first listing and the subscription.
-3. On `credential.updated`, or on `credential.switched` for `opencode-go`, it lists the integration again. Listings run one at a time; changes that arrive during one coalesce into a single further listing.
+Log entries name labels, credential ids, and reasons but never a key or an unrecognised error message. That covers `ctx.integration.get()` too, because the host decodes stored credential values while listing them, so its errors can quote a key.
 
-Each credential id not yet recorded is considered in turn. Connections carry no creation time and the host's listing is not in creation order, so a burst of new keys is imported in no guaranteed order. An OAuth or external credential is recorded without being read, because `connection.resolve` may refresh an OAuth token. For an API-key credential the importer runs the owner check from [Credential authorization](#credential-authorization), resolves that exact credential, runs the owner check again, and calls `importAccount()` in `accounts.ts`. Under the account-file lock, `importAccount()` appends a `primary` account only when no account holds the trimmed key, and otherwise leaves the file unwritten. The id is recorded after the import or the duplicate skip, so activating or removing host credentials later never re-adds an account the user removed from the pool, and a key the plugin's own activation connected is skipped as a duplicate. A failed owner check, a failed resolve, or a busy file leaves the id unrecorded, so the next credential event retries it. A damaged account file stops the importer, so that each event does not save another `.bak` copy.
+### 1.x import
 
-The host provides no ready signal or replay cursor for its live event stream. The installed `@opencode/plugin` 2.0.28 adapter starts the host subscription during the iterator's first `next()` call, and the importer makes that call before the catch-up listing; a test checks this ordering against the adapter with a host stream modelled on core's `Bus.subscribe`. A credential change the host never delivers, for example after the stream fails, is missed and the importer logs `account import stopped`. Several plugin instances in one server keep their own startup baseline but share one in-memory import history per account file. An import, a duplicate skip, or an empty resolve settles the credential id for every instance, and a claim held during the owner checks, the resolve and `importAccount()` makes other instances wait for that outcome instead of reading the key themselves. A failure releases the claim without settling the id, so any instance retries it at the next event. Without the shared history an instance that refused a key while another imported it could add the account back after the user removed it. The history is not persisted; it is dropped when the last importer of that account file stops, and an importer started later lists the settled ids in its baseline anyway. The lock-protected duplicate check still keeps one account per key. Stopping aborts the subscription, admits no further import, and waits for an import in progress, so nothing writes after cleanup resolves. The importer never activates, relabels, or removes host credentials, and its log entries name labels and reasons but never a key or an unrecognised error message. That covers `ctx.integration.get()` too, because the host decodes stored credential values while listing them, so its errors can quote a key.
+`importLegacyAccounts()` in `legacy-import.ts` moves the 1.x account file, `~/.config/opencode/opencode-go-accounts.json`, into OpenCode's credential store once. Setup runs it before the first credential read. Concurrent calls in one process share one run.
 
-### Credential authorization
+1. It returns at once, without a log entry, when the `legacy-import` marker exists. The setup host check already guarantees `ctx.integration.connect.key` and `ctx.credential.activate`.
+2. It reads the file without a lock. A missing file, or one with no accounts, records the marker and ends the import. A file that cannot be read, is not JSON, or is not an object with an `accounts` array of objects holding a string `apiKey` fails the import; nothing is created.
+3. When the provider owner check from [Credential authorization](#credential-authorization) fails, it returns `unsupported`.
+4. It takes the 1.x lock, `opencode-go-accounts.json.lock`, created exclusively, waiting up to two seconds. A lock file is stale when its modification time is more than 30 seconds old and its owner is not shown to be running. Such an old lock that cannot be read, records no valid process id, or records this OpenCode process's own id (runs within one process are already serialized) counts as abandoned. For any other process id, the plugin sends signal 0; the owner counts as running only when that succeeds or is refused for permission (`EPERM`). A stale lock is removed once, with a log entry, and the wait continues. Any other lock still held at the deadline returns `busy` with the message "the legacy account file `<path>` is locked by an OpenCode 1.x edit or another OpenCode 2 import; if you have confirmed that process has stopped, delete `<path>`.lock". Under the lock it checks the marker and reads the file again.
+5. Accounts are read with the 1.x rules: a role other than `overage_fallback` is `primary`, and an account that is not enabled is `disabled`. Duplicate keys merge into one, with the strongest role (`primary`, then `overage_fallback`, then `disabled`) and the first non-empty label. A label that contains any key in the file is dropped. Each account keeps the 1-based position of its first entry in the file, and messages name accounts only by that position.
+6. For each key, it compares the trimmed value with the keys of the listed pool members. Every credential that already holds the key gets the file's role, unless a role is stored for it. Otherwise it calls `ctx.integration.connect.key()` with the key and label, lists again, and requires exactly one member with that key before storing its role. An account without a label gets OpenCode's default name for a new key.
+7. Before the first `connect.key()` call of the import, in whichever run that happens, it saves `{ id }` under `legacy-import-prior-active`: the active credential id, or `null` when the active connection is not a stored credential. Any stored credential of the integration counts, including a sign-in or a shared identity that is not a pool member. Later runs keep the saved value. Because `connect.key()` activates each credential it adds, the active credential may be an imported key while the import is incomplete.
+8. Any failure logs `legacy account import failed`, leaves the marker unwritten, and keeps credentials already created; the next plugin load resumes, matching them as existing keys. A failed run does not restore the active credential, so a key it added may stay active until a later run completes the import.
+9. When every key is matched, it writes the marker. If `legacy-import-prior-active` exists, meaning some run added a key, it then settles the active credential once. It acts only while the active credential holds a key from the file, so a credential the user chose outside the import stays active, while a user's activation of an imported key during an incomplete import is undone. It activates the saved credential if it is still listed for the integration. When the saved value is `null` or the saved credential is gone, it activates the first credential, in file order, that holds a file key and has role `primary`. With no such credential, the last key the import added stays active; the pool still never selects a `disabled` key. A failure here is logged as `legacy account import could not restore the active credential`; the import stays complete and does not try again. Finally it deletes `legacy-import-prior-active` and logs `legacy accounts imported`. If no run ever added a key, the active credential is not touched.
+
+The importer logs every outcome itself: `legacy accounts imported`, `legacy account import found nothing to import`, `legacy account import postponed`, `legacy account import unsupported`, and `legacy account import failed`. An import that already completed logs nothing. The 1.x file is never written.
+
+---
+
+## Credential Authorization
 
 OpenCode 2 lets a provider be rebound to another integration, for example an OpenCode Console one with its own gateway and organization headers, and it can rebind between the moment a request is prepared and the moment the transport hook runs. The pool's personal keys must never reach another integration's gateway, so every credential write passes one authorization boundary (`createAuthorization()` in `v2.ts`) that reads the provider with `ctx.provider.get("opencode-go")` and checks two things:
 
@@ -109,7 +124,11 @@ OpenCode 2 lets a provider be rebound to another integration, for example an Ope
 
 After the model-list lookup, the provider owner and base URL are reread; model URLs come from that lookup. Authorization runs again after the advisory lookup, the last wait before a key is written, so the write follows the check synchronously. JavaScript cannot make the host's state and the write atomic, so the guarantee is the concrete one: the key is written only onto a URL that the configuration read just before the write names.
 
-When the check fails the hook leaves the request and the retry decision to the host, the account RPC reports the activation as `unsupported` with the reason, nothing is connected, and the log records `rotation inactive` once per change. Reasons name an origin and never a path, query or configured value. A reroute that no public configuration describes, such as a `model.request` hook that changes the base URL, cannot be told apart from a foreign gateway and is refused too. The check without a destination (activation, retry decisions) is the owner check alone. `ctx.model.list` is optional: without it only the provider's base URL can authorize. The plugin never changes the host's integration binding.
+When the check fails the hook leaves the request and the retry decision to the host, and the log records `rotation inactive` once per change. Reasons name an origin and never a path, query or configured value. A reroute that no public configuration describes, such as a `model.request` hook that changes the base URL, cannot be told apart from a foreign gateway and is refused too. The check without a destination (retry decisions) is the owner check alone. `ctx.model.list` is optional: without it only the provider's base URL can authorize. The plugin never changes the host's integration binding.
+
+---
+
+## Session Hooks
 
 ### Session scope
 
@@ -128,9 +147,9 @@ The host serializes WebSocket exchanges per session, so the transport keeps one 
 The `retry` hook classifies the host's decoded error (status and response body; a WebSocket `response.failed` frame is unwrapped to its nested error, as on the receive path). The event names neither the request nor its kind, so the hook relies on a per-session record of the agent loop (`primary` and `compaction` requests; the host runs them one at a time per session):
 
 - the credential failure class (`auth` or `quota`) of the latest attempt, cleared when the next attempt starts and consumed by the retry hook;
-- the accounts this retry chain has failed with.
+- the credential ids this retry chain has failed with.
 
-Both are recorded from the attempt's own lease whenever the response or frame is classified as an auth or quota failure, whatever the pool then did with it. The pool may refuse or only partly apply the penalty because a concurrent auxiliary request (for example a title) already advanced the account's availability generation; that decides what the *pool* believes about the account, but the agent loop's attempt still failed with that account and must not be sent back to it. The pool's shared availability rules are unchanged by this, and V1 does not use these records.
+Both are recorded from the attempt's own lease whenever the response or frame is classified as an auth or quota failure, whatever the pool then did with it. The pool may refuse or only partly apply the penalty because a concurrent auxiliary request (for example a title) already advanced the account's availability generation; that decides what the *pool* believes about the account, but the agent loop's attempt still failed with that account and must not be sent back to it. The pool's shared availability rules are unchanged by this.
 
 The chain's next attempts skip its failed accounts; auxiliary requests (`title`, `generate`) never do, and their successes never clear the chain. An agent-loop success, a retry decision that ends the pass (below), or the end of the session clears it.
 
@@ -148,65 +167,46 @@ Overloads, unknown 429s, and failures it could not attribute keep the host's dec
 
 ### Accepted bounded adaptation
 
-Promise hooks receive no cancellation signal, so the V2 transport never waits inside a hook for a cooldown. When every account is cooling, `http.request` probes the sticky account (skipping the chain's failed accounts while another enabled one exists) immediately and the retry hook's delay carries the wait. The only bounded waits inside hooks are the advisory usage lookup (750 ms, ended early when the session ends), the provider and model lookups, and response classification (1 s). The order inside a hook is: authorize, advisory lookup when only an overage account is usable, authorize again, then, with no wait in between, claim the lease, write the credential and register the attempt. The host's retry budget is accepted as it is: its attempt limit and delay schedule bound how often a chain retries, including when every account has failed the chain.
+Promise hooks receive no cancellation signal, so the transport never waits inside a hook for a cooldown. When every account is cooling, `http.request` probes the sticky account (skipping the chain's failed accounts while another account that is not disabled exists) immediately and the retry hook's delay carries the wait. The only bounded waits inside hooks are the advisory usage lookup (750 ms, ended early when the session ends), the provider and model lookups, and response classification (1 s). The order inside a hook is: authorize, advisory lookup when only an overage account is usable, authorize again, then, with no wait in between, claim the lease, write the credential and register the attempt. The host's retry budget is accepted as it is: its attempt limit and delay schedule bound how often a chain retries, including when every account has failed the chain.
 
 ### Coverage
 
 Session hooks cover the agent loop, compaction, title generation, and `session.generate`. Title and `session.generate` requests get an account and are attributed, but they do not go through the session retry decision. `ctx.generate.text` runs outside sessions and is not covered.
 
+### Replay data across accounts
+
+OpenCode records the active credential on each session step. The plugin swaps keys per request and leaves the active credential alone, so provider-side replay data produced by one account (encrypted reasoning, item ids) may be sent with another account's key. If that causes HTTP 400 responses, report it to OpenCode.
+
 ---
 
 ## Account Management
 
-`accounts.ts` implements add, list, set role, and remove once. Three front ends call it:
+The `/go-accounts` and `/go-usage` TUI commands call the plugin's RPC through `context.client.rpc(GoAccountsRpc)`, which also works for remote clients. `GoAccountsRpc` in `rpc.ts` has three methods:
 
-- the CLI, which addresses accounts by their 1-based number;
-- the V1 TUI, which edits the local file directly;
-- the V2 RPC, which the V2 TUI calls through `context.client.rpc(GoAccountsRpc)` and which also works for remote clients.
+- `list` returns the pool accounts with `id` (the credential id), `label`, `role`, a masked `keyHint`, and `active` (OpenCode's active credential);
+- `setRole` checks that the id is a current pool member, writes its role to plugin storage, and re-reads whichever shared pool is current, so a role saved while the last location closes applies to the pool a reopened OpenCode creates;
+- `usage` returns the quota report.
 
-It also implements `importAccount()` for the V2 credential importer. Unlike an add, an import never creates a duplicate key and never changes an existing account.
-
-The TUI selects accounts by a stable id (a truncated SHA-256 of `addedAt` and the key) rather than by position, so an account that moved or disappeared since the list was shown is rejected with a clear message instead of editing the wrong entry. Duplicate keys stay allowed, so an add moves `addedAt` forward by a millisecond, under the edit lock, when the same key was added at the same time; an id shared by two accounts in an older file is rejected rather than resolved to the first match (use the CLI number). Numbers given to the CLI are resolved inside the locked edit. Summaries carry a masked key hint and never the key; error messages never contain a key.
-
-Edits apply to the running plugin after a restart. Adding an account through `/go-accounts` also connects OpenCode Go when it has no stored key; the save and the connection are reported separately. OpenCode 1 reads the provider's public `source`: `api` means a stored key exists and is kept, `env`, `config`, and `custom` are reported as such even when a stored key sits underneath, and the public API cannot show that key, so the TUI asks whether to connect the pool account (replacing any stored OpenCode Go key) or keep the current connection unchanged, in which case rotation needs a stored key and a restart. OpenCode 2 reads the active connection and the provider ownership described above.
+Adding, removing, and renaming keys belongs to OpenCode's provider settings. Summaries carry a masked key hint and never the key; error messages never contain a key.
 
 ---
 
 ## Storage
 
-| File | Owner | Contents |
+| Data | Owner | Where |
 |---|---|---|
-| `~/.config/opencode/opencode-go-accounts.json` | account edits | `{ version, accounts, rotationIndex }` |
-| `~/.config/opencode/opencode-go-accounts.json.lock` | the edit holding it | process id and timestamp, for diagnosis only |
-| `~/.config/opencode/opencode-go-rotation.json` | the running plugin | `{ lastUsedIndex, lastUsedAccount }` |
+| Go API keys, labels, active credential, needs-sign-in state | OpenCode | OpenCode's credential store |
+| Roles, under `role:<credential id>` | the plugin | OpenCode's plugin storage (`ctx.storage`) |
+| 1.x import marker, under `legacy-import`, and the credential active before the import first added a key, under `legacy-import-prior-active` until completion | the plugin | OpenCode's plugin storage |
+| Log | the plugin | `~/.config/opencode/oc-go-multi-auth.log` |
 
-```json
-{
-  "version": 1,
-  "accounts": [
-    { "apiKey": "go_xxxxxxxxxxxx", "label": "Work", "addedAt": 1745800000000, "enabled": true, "role": "primary" }
-  ],
-  "rotationIndex": 0
-}
-```
-
-```json
-{ "lastUsedIndex": 0, "lastUsedAccount": "3f2a9c01d4b7e865" }
-```
-
-**Edits** take an exclusive lock file (`open(..., "wx")`), wait up to two seconds for it, and then fail with a busy error that names the lock path. A lock is never broken based on its age or process id; if no edit is running, delete the file by hand. Under the lock the account file is read strictly: unparseable or mis-shaped content stops the edit with an error and a `.bak.<timestamp>` copy, and nothing is written.
-
-**Writes** go to a unique temporary file created with mode `0600`, are flushed, and are renamed into place.
-
-**Reads** for the running plugin and for listings are lenient: unparseable content is copied to a `.bak.<timestamp>` file and treated as an empty account list, leaving the original file untouched.
-
-**The rotation hint** is written only by the running plugin, at startup and when the sticky account changes. It is resolved by `lastUsedAccount` first and by `lastUsedIndex` when the fingerprint is absent or no longer matches. `rotationIndex` in the account file is a legacy field: it is still read for compatibility and kept by edits, but the runtime no longer writes it.
+The 1.x files `opencode-go-accounts.json` and `opencode-go-rotation.json` are not written. The 1.x import reads the account file and takes its lock file until the import completes. It removes a lock file only when the file is more than 30 seconds old and its owner is not shown to be running.
 
 ---
 
 ## Security Considerations
 
-- **API keys are stored in plaintext** in `~/.config/opencode/`, readable only by the owner (`0600`).
-- **Keys stay inside the plugin.** RPC results, TUI dialogs, toasts, logs, and CLI output show labels and `...abcd` hints. Activation errors have the key replaced with `[redacted]`.
-- **Independent network calls** are the advisory usage lookup and the user-run `/go-usage` or `oc-go-multi-auth usage`, all to `GET https://opencode.ai/zen/go/v1/usage` with each account's bearer key.
-- **Plugin API dependencies** are optional peers: `@opencode-ai/plugin` for V1 and `@opencode/plugin` for V2. The package has no runtime dependency on OpenCode or Effect.
+- **Keys are stored by OpenCode,** in its credential store. The plugin stores no key; its plugin storage holds only roles, the import marker, and, while an import is unfinished, the id of the credential that was active before it.
+- **Keys stay out of output.** RPC results, TUI dialogs, toasts, and logs never contain a key. RPC results and the TUI show labels and `...abcd` hints; logs name credential ids.
+- **Independent network calls** go to `GET https://opencode.ai/zen/go/v1/usage` with an account's bearer key: `/go-usage` lists every pool account and queries each account that is not disabled (disabled accounts appear as `not queried`), and the automatic advisory lookup queries only cooling primary accounts.
+- **Plugin API dependency** is the optional peer `@opencode/plugin` (`>=2.6.3 <3`). The package has no runtime dependency on OpenCode or Effect.

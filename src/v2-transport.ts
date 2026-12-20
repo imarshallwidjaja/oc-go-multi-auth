@@ -18,7 +18,7 @@ import {
   MAX_CLASSIFICATION_BODY_BYTES,
   type ResponseClassification,
 } from "./classification.js"
-import { labelFor, type AccountPool, type AdvisoryCandidate, type Candidate, type Lease } from "./pool.js"
+import type { AccountPool, AdvisoryCandidate, Lease } from "./pool.js"
 
 type CredentialFailure = "auth" | "quota"
 
@@ -41,7 +41,7 @@ interface SessionScope {
    * with an agent-loop success, a retry decision that stops or restarts the
    * pass, or the session itself.
    */
-  readonly failed: Set<number>
+  readonly failed: Set<string>
 }
 
 interface HttpAttempt {
@@ -151,6 +151,7 @@ export interface V2TransportOptions {
    * (such as a Console one) never receives a pool key.
    */
   authorize?: (destination?: Destination) => Promise<boolean>
+  onAuthStatus?: (id: string, needsAuth: boolean) => void
 }
 
 export function createV2Transport(pool: AccountPool, options: V2TransportOptions = {}) {
@@ -180,45 +181,12 @@ export function createV2Transport(pool: AccountPool, options: V2TransportOptions
   const authorized = async (scope: SessionScope | undefined, destination?: Destination) =>
     !stopped(scope) && (await authorize(destination)) && !stopped(scope)
 
-  /** Picks the sticky candidate, or probes it when every account is cooling. */
-  const pickCandidate = (excluded?: ReadonlySet<number>): Candidate | undefined => {
+  /** Only wait for advisory usage when about to cross into overage. */
+  const advise = (scope: SessionScope | undefined, excluded?: ReadonlySet<string>) => {
     const candidate = pool.firstAvailable(now(), excluded)
-    if (candidate) return candidate
-    const probe = pool.probeCandidate(excluded)
-    if (!probe) return
-    logger("warn", "all candidates unavailable", {
-      label: labelFor(pool.accounts, probe.index),
-      index: probe.index,
-      class: "availability",
-      reason: "probe_sticky",
-    })
-    return probe
-  }
-
-  /**
-   * The only wait before an attempt takes its account: one bounded advisory
-   * lookup, made when just an overage account is usable. Hooks have no
-   * cancellation signal, so it ends early with the session; when every account
-   * is cooling the sticky account is probed and the host's retry delay owns any
-   * wait. Resolves undefined when the attempt must not proceed. Whatever it
-   * returns is only a proposal: the caller claims it, and writes the
-   * credential, in one synchronous step after this wait.
-   */
-  const advise = async (
-    scope: SessionScope | undefined,
-    excluded: ReadonlySet<number> | undefined,
-    destination: Destination,
-  ): Promise<AdvisoryCandidate | null | undefined> => {
-    const candidate = pool.firstAvailable(now(), excluded)
-    if (!candidate || pool.isPrimary(candidate.index)) return null
-    const tried = excluded ? new Set([...pool.advisoryAttempts(), ...excluded]) : pool.advisoryAttempts()
-    let recovered: AdvisoryCandidate | null = null
-    try {
-      recovered = await pool.selectAdvisoryPrimary(candidate.index, tried, scope?.abort.signal ?? pool.signal)
-    } catch {
-      // Session ended or pool disposed while the bounded lookup ran.
-    }
-    return (await authorized(scope, destination)) ? recovered : undefined
+    if (candidate?.role !== "overage_fallback") return
+    return pool.selectAdvisoryPrimary(candidate.id, excluded, scope?.abort.signal ?? pool.signal)
+      .catch(() => undefined)
   }
 
   /**
@@ -227,11 +195,15 @@ export function createV2Transport(pool: AccountPool, options: V2TransportOptions
    * counts as its cooldown's one advisory attempt, because the host retries on
    * its own and a failed attempt must leave the fallback to carry the next one.
    */
-  const reserve = (recovered: AdvisoryCandidate | null, excluded: ReadonlySet<number> | undefined): Lease | undefined => {
+  const reserve = (recovered: AdvisoryCandidate | undefined, excluded?: ReadonlySet<string>): Lease | undefined => {
     const claimed = recovered && pool.claimCandidate(recovered, excluded)
     if (claimed) return claimed
-    const candidate = pickCandidate(excluded)
-    return candidate && pool.lease(candidate)
+    const candidate = pool.firstAvailable(now(), excluded)
+    if (candidate) return pool.lease(candidate)
+    const probe = pool.probeCandidate(excluded)
+    if (!probe) return
+    logger("warn", "all candidates unavailable", { id: probe.id, class: "availability", reason: "probe_sticky" })
+    return pool.lease(probe)
   }
 
   const settle = (
@@ -241,11 +213,11 @@ export function createV2Transport(pool: AccountPool, options: V2TransportOptions
     classification: ResponseClassification | null,
     kind: SessionRequestKind,
   ) => {
+    if (!pool.owns(lease)) return
     if (!classification) {
       if (status === 429) {
         logger("warn", "credential rotation suppressed", {
-          label: labelFor(pool.accounts, lease.index),
-          index: lease.index,
+          id: lease.id,
           status,
           class: "unknown",
           reason: "unclassified_429",
@@ -255,8 +227,7 @@ export function createV2Transport(pool: AccountPool, options: V2TransportOptions
     }
     if (classification.class === "overload") {
       logger("warn", "credential rotation suppressed", {
-        label: labelFor(pool.accounts, lease.index),
-        index: lease.index,
+        id: lease.id,
         status,
         class: classification.class,
         reason: classification.reason,
@@ -271,12 +242,15 @@ export function createV2Transport(pool: AccountPool, options: V2TransportOptions
     // account its own attempt just failed with.
     if (RETRIED_KINDS.has(kind) && scope && !stopped(scope)) {
       scope.failure = classification.class
-      scope.failed.add(lease.index)
+      scope.failed.add(lease.id)
     }
-    if (outcome !== "applied") return
+    if (!outcome) return
+    if (classification.reason === "http_401" || classification.reason === "body_api_key"
+      || classification.reason === "body_authentication") {
+      options.onAuthStatus?.(lease.id, true)
+    }
     logger("warn", "credential penalty", {
-      label: labelFor(pool.accounts, lease.index),
-      index: lease.index,
+      id: lease.id,
       status,
       class: classification.class,
       reason: classification.reason,
@@ -286,8 +260,9 @@ export function createV2Transport(pool: AccountPool, options: V2TransportOptions
     })
   }
 
-  const succeed = (lease: Lease, scope: SessionScope | undefined, status: number | undefined, kind: SessionRequestKind) => {
-    pool.settleSuccess(lease, { status, class: "availability", reason: "prior_penalty" })
+  const succeed = (lease: Lease, scope: SessionScope | undefined, kind: SessionRequestKind) => {
+    if (!pool.owns(lease)) return
+    if (pool.settleSuccess(lease)) options.onAuthStatus?.(lease.id, false)
     // Only the agent loop's own success ends its failure chain; an auxiliary
     // request succeeding on the same account says nothing about it.
     if (RETRIED_KINDS.has(kind) && scope && !stopped(scope)) {
@@ -311,9 +286,11 @@ export function createV2Transport(pool: AccountPool, options: V2TransportOptions
       }
       // Auxiliary requests are not part of the agent loop's chain and skip its exclusions.
       const excluded = retried ? scope?.failed : undefined
-      const advice = await advise(scope, excluded, destination)
+      const pending = advise(scope, excluded)
+      const advice = pending && await pending
+      if (pending && !(await authorized(scope, destination))) return
       // Everything from here to the credential write is synchronous.
-      if (advice === undefined || stopped(scope)) return
+      if (stopped(scope)) return
       const lease = reserve(advice, excluded)
       if (!lease) return
       const key = lease.account.apiKey
@@ -335,7 +312,7 @@ export function createV2Transport(pool: AccountPool, options: V2TransportOptions
       // A later hook changed the credential: the outcome no longer belongs to this lease.
       if (!carriesCredential(event.request.headers, attempt.lease.account.apiKey)) return
       if (event.response.ok) {
-        succeed(attempt.lease, attempt.scope, event.response.status, attempt.kind)
+        succeed(attempt.lease, attempt.scope, attempt.kind)
         return
       }
       const classification = await classifyResponse(event.response, inspectionTimeoutMs, now)
@@ -351,9 +328,11 @@ export function createV2Transport(pool: AccountPool, options: V2TransportOptions
       const retried = RETRIED_KINDS.has(event.kind)
       if (retried) scope.failure = undefined
       const excluded = retried ? scope.failed : undefined
-      const advice = await advise(scope, excluded, destination)
+      const pending = advise(scope, excluded)
+      const advice = pending && await pending
+      if (pending && !(await authorized(scope, destination))) return
       // Everything from here to the exchange registration is synchronous.
-      if (advice === undefined || stopped(scope)) return
+      if (stopped(scope)) return
       const lease = reserve(advice, excluded)
       if (!lease) return
       if (!applyCredentialToRecord(event.headers, lease.account.apiKey)) return
@@ -375,7 +354,7 @@ export function createV2Transport(pool: AccountPool, options: V2TransportOptions
       // terminal frame says nothing about this credential.
       const own = exchange.responseID !== undefined && frame.type !== "error" && frame.responseID === exchange.responseID
       if (frame.type === "response.completed") {
-        if (own) succeed(exchange.lease, scope, undefined, event.kind)
+        if (own) succeed(exchange.lease, scope, event.kind)
       } else if (frame.type === "error") {
         settle(exchange.lease, scope, frame.status, classifyErrorPayload(frame.status, frame.payload, now), event.kind)
       } else if (frame.type === "response.failed" && own) {
@@ -398,7 +377,7 @@ export function createV2Transport(pool: AccountPool, options: V2TransportOptions
       const scope = scopes.get(event.sessionID)
       const failure = scope?.failure
       if (scope) scope.failure = undefined
-      if (!(await authorized(scope))) return
+      if (!(await authorized(scope)) || !pool.enabled) return
       const classification = classifyErrorBody(event.error.status, event.error.response?.body, now)
       if (!classification || classification.class === "overload") return
       const time = now()

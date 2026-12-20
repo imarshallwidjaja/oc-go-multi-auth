@@ -1,159 +1,98 @@
-// Account management shared by the CLI, the V1 TUI and the V2 RPC. Results are
-// display-safe summaries; an API key never leaves this module except as a masked hint.
+import type { Plugin } from "@opencode/plugin"
 import { log } from "./logger.js"
-import {
-  accountId,
-  loadAccounts,
-  loadRotationState,
-  resolveLastUsedIndex,
-  updateAccounts,
-} from "./storage.js"
-import { parseAccountRole, type AccountRole, type AccountsFile, type GoAccount } from "./types.js"
-import { accountLabel, maskApiKey } from "./usage.js"
+import { LEGACY_IMPORT_MARKER, PROVIDER_ID } from "./opencode.js"
+import { isAccountRole, type AccountRole, type GoAccount } from "./types.js"
+import { maskApiKey } from "./usage.js"
 
-export interface AccountSummary {
-  /** Stable identity that survives reordering; see accountId(). */
-  id: string
-  /** 1-based position in the account file at read time. */
-  number: number
-  label: string
-  role: AccountRole
-  enabled: boolean
-  keyHint: string
-  /** The account the runtime last recorded as sticky. */
-  lastUsed: boolean
+type Context = Plugin.Context
+type Connection = Awaited<ReturnType<Context["integration"]["get"]>>["data"]["connections"][number]
+export type CredentialConnection = Extract<Connection, { type: "credential" }>
+
+interface AccountListing {
+  accounts: GoAccount[]
+  connections: Map<string, CredentialConnection>
+  activeId: string | undefined
 }
 
-/** Selects an account by CLI number or by stable id from a listing. */
-export type AccountRef = { number: number; input?: string } | { id: string }
-
-/** A rejected edit; the message is safe to show and never contains a key. */
-export class AccountInputError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = "AccountInputError"
-  }
+export interface RoleStore {
+  get(id: string): Promise<AccountRole | undefined>
+  set(id: string, role: AccountRole): Promise<void>
 }
 
-function summarize(account: GoAccount, index: number, lastUsedIndex: number): AccountSummary {
+export function createRoleStore(storage: Context["storage"]): RoleStore {
+  const key = (id: string) => `role:${id}`
   return {
-    id: accountId(account),
-    number: index + 1,
-    label: accountLabel(account, index),
-    role: account.role,
-    enabled: account.enabled,
-    keyHint: maskApiKey(account.apiKey),
-    lastUsed: index === lastUsedIndex,
+    async get(id) {
+      const value = await storage.get(key(id))
+      if (value === undefined || isAccountRole(value)) return value
+      // Only an absent role defaults to primary. Park malformed entries until edited.
+      log("warn", "invalid account role", { id })
+      return "disabled"
+    },
+    set: (id, role) => storage.set(key(id), role),
   }
 }
-
-function resolve(data: AccountsFile, ref: AccountRef) {
-  if ("id" in ref) {
-    const matches = data.accounts.flatMap((account, index) => accountId(account) === ref.id ? [index] : [])
-    if (matches.length === 0) throw new AccountInputError("That account no longer exists. Reopen the account list and try again.")
-    // Files written before ids were kept unique can hold two accounts with one key and add time.
-    if (matches.length > 1) {
-      throw new AccountInputError(
-        "Several accounts share this key and add time, so this account cannot be told apart. Use the CLI with an account number.",
-      )
-    }
-    return matches[0]
-  }
-  const index = ref.number - 1
-  if (!Number.isInteger(ref.number) || index < 0 || index >= data.accounts.length) {
-    throw new AccountInputError(
-      `invalid account number "${ref.input ?? ref.number}". Choose 1-${data.accounts.length}`,
-    )
-  }
-  return index
-}
-
-function parseRole(value: unknown): AccountRole {
-  const role = parseAccountRole(value)
-  if (!role) throw new AccountInputError('role must be "primary" or "overage_fallback"')
-  return role
-}
-
-/** Lenient read: a corrupt account file is backed up and listed as empty. */
-export function listAccounts(): AccountSummary[] {
-  const data = loadAccounts()
-  const lastUsedIndex = resolveLastUsedIndex(data.accounts, loadRotationState())
-  return data.accounts.map((account, index) => summarize(account, index, lastUsedIndex))
-}
-
-export async function addAccount(input: { apiKey: unknown; label?: unknown; role?: unknown }) {
-  const apiKey = typeof input.apiKey === "string" ? input.apiKey.trim() : ""
-  if (!apiKey) throw new AccountInputError("An API key is required.")
-  if (input.label !== undefined && typeof input.label !== "string") {
-    throw new AccountInputError("The label must be text.")
-  }
-  const label = input.label?.trim() || undefined
-  const role = input.role === undefined || input.role === "" ? "primary" : parseRole(input.role)
-  const { account, count } = await updateAccounts((data) => append(data, { apiKey, label, role }))
-  const summary = summarize(account, count - 1, -1)
-  log("info", "add", { label: summary.label, role, count })
-  return { account: summary, count }
-}
-
-/** Appends an enabled account. Runs inside updateAccounts. */
-function append(data: AccountsFile, input: Pick<GoAccount, "apiKey" | "label" | "role">) {
-  // The id hashes the key and add time. Duplicate keys are allowed, so two adds
-  // in one millisecond move the later one forward to keep ids unique.
-  let addedAt = Date.now()
-  while (data.accounts.some((existing) => existing.apiKey === input.apiKey && existing.addedAt === addedAt)) addedAt++
-  const account: GoAccount = { apiKey: input.apiKey, label: input.label, addedAt, enabled: true, role: input.role }
-  data.accounts.push(account)
-  if (data.accounts.length === 1) data.rotationIndex = 0
-  return { account, count: data.accounts.length }
-}
-
-// Thrown inside updateAccounts so a duplicate import leaves the file unwritten.
-const alreadyPooled = Symbol("already pooled")
 
 /**
- * Adds a key the host connected as a primary account, unless any account
- * already holds it, enabled or not. The check runs under the account lock, so
- * concurrent imports of one key append it once and never change an existing
- * account. Unlike addAccount, it never creates a duplicate.
+ * The pool's trust boundary. resolve() accepts ids from *any* integration, so
+ * only the Go integration's own key credentials may be resolved: never env
+ * connections, shared sign-ins, or ids from events, RPC or stored metadata.
  */
-export async function importAccount(input: { apiKey: string; label?: string }) {
-  const apiKey = input.apiKey.trim()
-  if (!apiKey) throw new AccountInputError("An API key is required.")
-  const label = input.label?.trim() || undefined
-  try {
-    const { account, count } = await updateAccounts((data) => {
-      if (data.accounts.some((existing) => existing.apiKey.trim() === apiKey)) throw alreadyPooled
-      return append(data, { apiKey, label, role: "primary" })
-    })
-    const summary = summarize(account, count - 1, -1)
-    log("info", "import", { label: summary.label, count })
-    return { status: "imported" as const, account: summary, count }
-  } catch (error) {
-    if (error === alreadyPooled) return { status: "duplicate" as const }
-    throw error
+export function isPoolMember(connection: Connection): connection is CredentialConnection {
+  return connection.type === "credential" && connection.method === "key" && connection.experimental?.identity === undefined
+}
+
+let warnedUnroled = false
+
+export async function readAccounts(ctx: Context, roles: RoleStore): Promise<AccountListing> {
+  // Until the 1.x import completes, a credential without a role may be an imported overage
+  // or disabled key whose role was not saved yet: keep it out of rotation.
+  const imported = await ctx.storage.get(LEGACY_IMPORT_MARKER) !== undefined
+  const unroled: AccountRole = imported ? "primary" : "disabled"
+  const { data } = await ctx.integration.get({ integrationID: PROVIDER_ID })
+  if (data.id !== PROVIDER_ID) throw new Error("Unexpected integration")
+  const members = data.connections.filter(isPoolMember)
+  const active = await ctx.integration.connection.active(PROVIDER_ID)
+  const connections = new Map<string, CredentialConnection>()
+  const resolved = await Promise.all(members.map(async (connection): Promise<GoAccount | undefined> => {
+    const { id, label } = connection
+    try {
+      const value = await ctx.integration.connection.resolve(connection)
+      if (value?.type !== "key") return
+      const apiKey = value.key.trim()
+      if (!apiKey || /[\r\n\0]/.test(apiKey)) return
+      const stored = await roles.get(id)
+      if (stored === undefined && !imported && !warnedUnroled) {
+        warnedUnroled = true
+        log("warn", "Go credentials without a role stay disabled until the 1.x account import completes")
+      }
+      const role = stored ?? unroled
+      connections.set(id, connection)
+      return { id, label, apiKey, role }
+    } catch (error) {
+      // A partial listing would drop this key's state; the caller treats the listing as unavailable.
+      log("warn", "Go credential or role could not be read", { id })
+      throw error
+    }
+  }))
+  const accounts = resolved.filter((account) => account !== undefined)
+  // A pasted key can also occur in a user-supplied label, including another account's.
+  for (const account of accounts) {
+    const label = account.label?.replace(/\s+/g, " ").trim()
+    account.label = label && !accounts.some(({ apiKey }) => label.includes(apiKey)) ? label : "OpenCode Go"
+  }
+  const activeId = active?.type === "credential" && connections.has(active.id) ? active.id : undefined
+  return { accounts, connections, activeId }
+}
+
+export function summarize(account: GoAccount, activeId: string | undefined) {
+  return {
+    id: account.id,
+    label: account.label ?? "OpenCode Go",
+    role: account.role,
+    keyHint: maskApiKey(account.apiKey),
+    active: account.id === activeId,
   }
 }
 
-export async function setAccountRole(ref: AccountRef, role: unknown) {
-  const parsed = parseRole(role)
-  const summary = await updateAccounts((data) => {
-    const index = resolve(data, ref)
-    data.accounts[index].role = parsed
-    return summarize(data.accounts[index], index, -1)
-  })
-  log("info", "set-role", { label: summary.label, role: parsed, index: summary.number - 1 })
-  return summary
-}
-
-export async function removeAccount(ref: AccountRef) {
-  const summary = await updateAccounts((data) => {
-    const index = resolve(data, ref)
-    const [removed] = data.accounts.splice(index, 1)
-    if (data.rotationIndex >= data.accounts.length) {
-      data.rotationIndex = Math.max(0, data.accounts.length - 1)
-    }
-    return summarize(removed, index, -1)
-  })
-  log("info", "remove", { label: summary.label })
-  return summary
-}
+export type AccountSummary = ReturnType<typeof summarize>

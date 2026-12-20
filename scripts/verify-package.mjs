@@ -46,7 +46,6 @@ function declaredPaths(pkg) {
   }
   visit(pkg.main)
   visit(pkg.types)
-  visit(pkg.bin)
   visit(pkg.exports)
   return paths
 }
@@ -57,8 +56,10 @@ function checkArchiveContents(pkg, files) {
   for (const path of declaredPaths(pkg)) assert.ok(present.has(path), `package.json declares ${path} but the archive does not contain it`)
   const unexpected = files.filter((path) => !ROOT_FILES.has(path) && !/^dist\/[^/]+\.(js|d\.ts)$/.test(path))
   assert.deepEqual(unexpected, [], `archive contains files outside the public allowlist: ${unexpected.join(", ")}`)
-  const retired = files.filter((path) => path.includes("v2-provider"))
-  assert.deepEqual(retired, [], `archive contains retired native-provider output: ${retired.join(", ")}`)
+  assert.equal(pkg.bin, undefined)
+  assert.deepEqual(Object.keys(pkg.exports).sort(), [".", "./rpc", "./tui"])
+  const retired = files.filter((path) => /^dist\/(v2-provider|cli|v1-connect|fetch|storage|runtime|rotate|v2-import)\./.test(path))
+  assert.deepEqual(retired, [], `archive contains retired output: ${retired.join(", ")}`)
 }
 
 // The install smoke test cannot catch an undeclared dependency that npm happens
@@ -86,18 +87,22 @@ import { GoAccountsRpc } from "oc-go-multi-auth/rpc"
 
 assert.equal(typeof plugin.id, "string")
 assert.equal(typeof plugin.setup, "function", "root export must expose the V2 setup()")
-assert.equal(typeof plugin.server, "function", "root export must expose the V1 server()")
+assert.deepEqual(await plugin.server(), {}, "V1 compatibility stub must return no hooks")
+assert.deepEqual(await plugin.server(), {})
+const { readFileSync } = await import("node:fs")
+const log = readFileSync(process.env.HOME + "/.config/opencode/oc-go-multi-auth.log", "utf8")
+const warning = "oc-go-multi-auth 2.x requires OpenCode 2; pin oc-go-multi-auth@1 for OpenCode 1"
+assert.equal(log.split(warning).length, 2, "V1 users should see one upgrade warning")
 assert.equal(typeof tui.id, "string")
-assert.equal(typeof tui.tui, "function", "./tui export must expose the V1 tui()")
+assert.equal(tui.tui, undefined)
 assert.equal(typeof tui.setup, "function", "./tui export must expose the V2 setup()")
 assert.equal(GoAccountsRpc.id, "oc-go-multi-auth")
-assert.deepEqual(Object.keys(GoAccountsRpc.methods).sort(), ["add", "list", "remove", "setRole", "usage"])
+assert.deepEqual(Object.keys(GoAccountsRpc.methods).sort(), ["list", "setRole", "usage"])
 await assert.rejects(import("oc-go-multi-auth/v2/provider"), "the retired ./v2/provider export must stay unpublished")
 `
 
 // Installs the archive into an empty project outside the checkout, so only the
-// package's own dependencies are available. HOME is isolated so the CLI and
-// plugin never read or write the real OpenCode config.
+// package's own dependencies are available. Each runtime gets an isolated HOME.
 function smokeInstall(pkg, tarball) {
   const scratch = mkdtempSync(join(tmpdir(), "oc-go-multi-auth-smoke-"))
   try {
@@ -118,14 +123,9 @@ function smokeInstall(pkg, tarball) {
     writeFileSync(join(project, "smoke.mjs"), SMOKE_SCRIPT)
     for (const runtime of ["node", "bun"]) {
       log(`importing root, ./tui and ./rpc without OpenCode peers under ${runtime}`)
-      run(runtime, ["smoke.mjs"], { cwd: project, env })
+      run(runtime, ["smoke.mjs"], { cwd: project, env: { ...env, HOME: join(home, runtime) } })
     }
-
-    const bin = join(project, "node_modules", ".bin", PUBLIC_NAME)
-    log("running the CLI bin (requires bun on PATH)")
-    assert.equal(run(bin, ["--version"], { cwd: project, env, capture: true }).trim(), pkg.version)
-    assert.match(run(bin, ["--help"], { cwd: project, env, capture: true }), /Manage OpenCode Go multi-account auth/)
-    assert.match(run(bin, ["list"], { cwd: project, env, capture: true }), /No Go accounts configured\./)
+    assert.equal(existsSync(join(project, "node_modules", ".bin", PUBLIC_NAME)), false)
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }

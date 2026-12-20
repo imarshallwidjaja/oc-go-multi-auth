@@ -1,20 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test"
-import { mkdtempSync, rmSync } from "fs"
-import { tmpdir } from "os"
-import { join } from "path"
-import { saveAccounts } from "../storage"
+import { describe, expect, it } from "bun:test"
 import type { GoAccount } from "../types"
 import {
   collectAccountUsage,
   formatAggregateUsage,
-  formatUsageReport,
+  formatAccountRow,
+  type AccountUsageRow,
   maskApiKey,
   parseUsagePayload,
-  reportGoUsage,
 } from "../usage"
-
-const origHome = process.env.HOME
-let tmpHome: string
 
 function mk(
   apiKey: string,
@@ -22,7 +15,12 @@ function mk(
   label?: string,
   role: GoAccount["role"] = "primary",
 ): GoAccount {
-  return { apiKey, label, addedAt: Date.now(), enabled, role }
+  return { id: `crd_${label}`, apiKey, label, role: enabled ? role : "disabled" }
+}
+
+function accountText(row: AccountUsageRow) {
+  const { title, message } = formatAccountRow(row)
+  return `${title}\n${message}`
 }
 
 function usageWindow(
@@ -56,16 +54,6 @@ function usageResponse(body: unknown = usageBody(), status = 200, headers?: Head
     headers: { "content-type": "application/json", ...headers },
   })
 }
-
-beforeEach(() => {
-  tmpHome = mkdtempSync(join(tmpdir(), "go-usage-test-"))
-  process.env.HOME = tmpHome
-})
-
-afterEach(() => {
-  process.env.HOME = origHome
-  try { rmSync(tmpHome, { recursive: true, force: true }) } catch {}
-})
 
 describe("parseUsagePayload", () => {
   it("accepts live { usage: { rolling, weekly, monthly } } with percent + resetsAt", () => {
@@ -182,13 +170,38 @@ describe("parseUsagePayload", () => {
   })
 })
 
-describe("formatUsageReport", () => {
+describe("usage summaries and details", () => {
+  it("gives each account a list title and the details shown when it is opened", () => {
+    const payload = {
+      rolling: { status: "ok" as const, percent: 12, resetsAt: "2026-09-15T08:00:00.000Z" },
+      weekly: { status: "rate-limited" as const, percent: 100, resetsAt: "2026-09-20T00:00:00.000Z" },
+      monthly: { status: "ok" as const, percent: 0, resetsAt: "2026-10-01T00:00:00.000Z" },
+      useBalance: true,
+      balanceUsd: 3.5,
+    }
+    expect(formatAccountRow({ kind: "ok", index: 0, account: { label: "Work", role: "primary" }, keyHint: "...x1ab", payload })).toEqual({
+      title: "1. Work  [primary]  key ...x1ab  no remaining",
+      message: [
+        "5-hour   12% used  (88% left)   ok           resets 2026-09-15 08:00 UTC",
+        "   weekly  100% used  (0% left)    rate-limited resets 2026-09-20 00:00 UTC",
+        "   monthly   0% used  (100% left)  ok           resets 2026-10-01 00:00 UTC",
+        "   Use balance is enabled",
+        "   $3.50",
+      ].join("\n"),
+    })
+    expect(formatAccountRow({
+      kind: "error", index: 1, account: { label: "Broken", role: "primary" }, keyHint: "...zzzz", error: "unauthorized (401)",
+    })).toEqual({ title: "2. Broken  [primary]  key ...zzzz  lookup failed", message: "unauthorized (401)" })
+    expect(formatAccountRow({ kind: "disabled", index: 2, account: { label: "Old", role: "disabled" } }))
+      .toEqual({ title: "3. Old  [disabled]  not queried", message: "3. Old  [disabled]  not queried" })
+  })
+
   it("includes labels, roles, masked keys, remaining headlines, and window percents", () => {
     const work = mk("go_work_key_x1ab", true, "Work")
     const personal = mk("go_personal_zz99", true, "Personal")
     const unlabeled = mk("short", true)
     const old = mk("go_old_key_dead", false, "Old")
-    const report = formatUsageReport([
+    const rows: AccountUsageRow[] = [
       {
         kind: "ok",
         index: 0,
@@ -223,21 +236,16 @@ describe("formatUsageReport", () => {
           monthly: { status: "ok", percent: 0, resetsAt: "2026-10-01T00:00:00.000Z" },
         },
       },
-    ])
-
-    expect(report.startsWith([
-      "OpenCode Go usage",
-      "",
-      "Aggregate available",
+    ]
+    const report = rows.map(accountText).join("\n")
+    expect(formatAggregateUsage(rows).message).toBe([
       "   5-hour   188% left",
       "   weekly   257% left",
       "   monthly  209% left",
-      "",
-      "1. Work  [primary]  key ...x1ab  remaining",
-    ].join("\n"))).toBe(true)
+    ].join("\n"))
     expect(report).toContain("1. Work  [primary]  key ...x1ab  remaining")
     expect(report).toContain("2. Personal  [primary]  key ...zz99  no remaining")
-    expect(report).toContain("3. Old  [primary]  disabled (not queried)")
+    expect(report).toContain("3. Old  [disabled]  not queried")
     expect(report).toContain("4. Account 4  [primary]")
     expect(report).toContain("5-hour")
     expect(report).toContain("12% used")
@@ -253,13 +261,13 @@ describe("formatUsageReport", () => {
 
   it("normalizes displayed label whitespace without exposing short keys", () => {
     const account = mk("shorter", true, " Work\n\n\t Account ")
-    const report = formatUsageReport([{
+    const report = accountText({
       kind: "error",
       index: 0,
       account,
       keyHint: maskApiKey(account.apiKey),
       error: "unauthorized (401)",
-    }])
+    })
 
     expect(report).toContain("1. Work Account  [primary]  key ****  lookup failed")
     expect(report).not.toContain("shorter")
@@ -267,7 +275,7 @@ describe("formatUsageReport", () => {
   })
 
   it("shows optional USD only when present on a valid payload", () => {
-    const withUsd = formatUsageReport([{
+    const withUsd = accountText({
       kind: "ok",
       index: 0,
       account: mk("key-aaaa", true, "Work"),
@@ -278,8 +286,8 @@ describe("formatUsageReport", () => {
         monthly: { status: "ok", percent: 1, resetsAt: "2026-10-01T00:00:00.000Z" },
         balanceUsd: 12.5,
       },
-    }])
-    const withoutUsd = formatUsageReport([{
+    })
+    const withoutUsd = accountText({
       kind: "ok",
       index: 0,
       account: mk("key-aaaa", true, "Work"),
@@ -289,13 +297,13 @@ describe("formatUsageReport", () => {
         weekly: { status: "ok", percent: 1, resetsAt: "2026-09-20T00:00:00.000Z" },
         monthly: { status: "ok", percent: 1, resetsAt: "2026-10-01T00:00:00.000Z" },
       },
-    }])
+    })
     expect(withUsd).toContain("$12.50")
     expect(withoutUsd).not.toContain("$")
   })
 
   it("mentions Use balance when the optional field is true", () => {
-    const report = formatUsageReport([{
+    const report = accountText({
       kind: "ok",
       index: 0,
       account: mk("key-aaaa", true, "Work"),
@@ -306,15 +314,8 @@ describe("formatUsageReport", () => {
         monthly: { status: "ok", percent: 1, resetsAt: "2026-10-01T00:00:00.000Z" },
         useBalance: true,
       },
-    }])
+    })
     expect(report).toContain("Use balance is enabled")
-  })
-
-  it("prints that no Go accounts are configured for empty storage", () => {
-    const report = formatUsageReport([])
-    expect(report).toContain("No Go accounts configured.")
-    expect(report).not.toContain("Aggregate")
-    expect(report).not.toContain("no usage data")
   })
 
   it("sums leftover percent for ok windows and keeps one decimal when the total is not whole", () => {
@@ -342,7 +343,7 @@ describe("formatUsageReport", () => {
         },
       },
     ]
-    const report = formatUsageReport(rows)
+    const report = formatAggregateUsage(rows).message
 
     expect(report).toContain("   5-hour   188.5% left")
     expect(report).toContain("   weekly   100% left")
@@ -350,8 +351,8 @@ describe("formatUsageReport", () => {
     expect(formatAggregateUsage(rows).title).toBe(
       "Aggregate  5-hour 188.5% left \u00b7 weekly 100% left \u00b7 monthly 200% left",
     )
-    expect(report).toContain("(60% left)")
-    expect(report).toContain("rate-limited")
+    expect(accountText(rows[0])).toContain("(60% left)")
+    expect(accountText(rows[0])).toContain("rate-limited")
   })
 
   it("shows no usage data when every stored account failed or is disabled", () => {
@@ -365,21 +366,13 @@ describe("formatUsageReport", () => {
         error: "network error",
       },
     ]
-    const report = formatUsageReport(rows)
-    expect(formatAggregateUsage(rows)).toMatchObject({
-      value: "aggregate",
+    const report = rows.map(accountText).join("\n")
+    expect(formatAggregateUsage(rows)).toEqual({
       title: "Aggregate  no usage data",
       message: "no usage data",
     })
 
-    expect(report.startsWith([
-      "OpenCode Go usage",
-      "",
-      "Aggregate available",
-      "no usage data",
-      "",
-      "1. Old  [primary]  disabled (not queried)",
-    ].join("\n"))).toBe(true)
+    expect(report).toContain("1. Old  [disabled]  not queried")
     expect(report).toContain("2. Broken  [primary]  key ...zzzz  lookup failed")
     expect(report).not.toContain("0% left")
     expect(report).not.toContain("super-secret-key-zzzz")
@@ -387,13 +380,13 @@ describe("formatUsageReport", () => {
   })
 
   it("shows per-account lookup failures without a full key", () => {
-    const report = formatUsageReport([{
+    const report = accountText({
       kind: "error",
       index: 0,
       account: mk("super-secret-key-zzzz", true, "Broken"),
       keyHint: maskApiKey("super-secret-key-zzzz"),
       error: "unauthorized (401)",
-    }])
+    })
     expect(report).toContain("lookup failed")
     expect(report).toContain("unauthorized (401)")
     expect(report).toContain("...zzzz")
@@ -472,27 +465,5 @@ describe("collectAccountUsage", () => {
       "response too large",
       "invalid usage response",
     ])
-  })
-})
-
-describe("reportGoUsage", () => {
-  it("loads stored accounts and formats the report", async () => {
-    saveAccounts({
-      version: 1,
-      accounts: [
-        mk("stored-key-x1ab", true, "Work"),
-        mk("stored-key-old1", false, "Old"),
-      ],
-      rotationIndex: 0,
-    })
-    const fetch = async () => usageResponse()
-    const report = await reportGoUsage({ fetch, timeoutMs: 1_000 })
-    expect(report).toContain("Aggregate available")
-    expect(report).toContain("   5-hour   88% left")
-    expect(report).toContain("   weekly   60% left")
-    expect(report).toContain("   monthly  10% left")
-    expect(report).toContain("1. Work  [primary]  key ...x1ab  remaining")
-    expect(report).toContain("disabled (not queried)")
-    expect(report).not.toContain("stored-key-x1ab")
   })
 })

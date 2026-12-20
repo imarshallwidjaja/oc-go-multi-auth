@@ -12,7 +12,6 @@ function ensure(dir: string) {
 export function log(level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) {
   const dir = join(process.env.HOME ?? "/root", ".config", "opencode")
   const file = join(dir, "oc-go-multi-auth.log")
-  ensure(dir)
   const entry = JSON.stringify({
     ts: new Date().toISOString(),
     level,
@@ -20,6 +19,7 @@ export function log(level: "info" | "warn" | "error", msg: string, data?: Record
     ...data,
   })
   try {
+    ensure(dir)
     appendFileSync(file, entry + "\n", "utf-8")
   } catch {
     // silently ignore log write failures

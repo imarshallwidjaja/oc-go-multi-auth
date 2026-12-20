@@ -1,5 +1,4 @@
-// Shared failure classification for every transport: the V1 fetch replay loop,
-// V2 HTTP response hooks, V2 WebSocket frames and V2 retry decisions.
+// Shared failure classification for HTTP responses, WebSocket frames and retries.
 
 export type RotationReason =
   | "http_401"
@@ -84,10 +83,6 @@ const plaintextValidationSignals = [
   /\bexpected (?:format|type)\b/i,
 ]
 
-export function callerAbortError(signal: AbortSignal) {
-  return signal.reason ?? new DOMException("This operation was aborted", "AbortError")
-}
-
 function messageReason(message: string): RotationReason | null {
   return messageSignals.find(([pattern]) => pattern.test(message))?.[1] ?? null
 }
@@ -158,7 +153,6 @@ async function inspectResponseBody(
   response: Response,
   contentType: string,
   timeoutMs: number,
-  signal?: AbortSignal,
 ): Promise<RotationReason | null> {
   const contentLength = Number(response.headers.get("content-length"))
   if (Number.isFinite(contentLength) && contentLength > MAX_CLASSIFICATION_BODY_BYTES) return null
@@ -178,36 +172,16 @@ async function inspectResponseBody(
   const cancelClone = () => {
     void reader.cancel().catch(() => {})
   }
-  if (signal?.aborted) {
-    cancelClone()
-    try {
-      reader.releaseLock()
-    } catch {}
-    throw callerAbortError(signal)
-  }
   let deadlineHandle: ReturnType<typeof setTimeout> | undefined
   const deadline = new Promise<null>((resolve) => {
     deadlineHandle = setTimeout(() => resolve(null), Math.max(0, timeoutMs))
   })
-  let abortReject: ((error: unknown) => void) | undefined
-  const aborted = signal
-    ? new Promise<never>((_, reject) => {
-        abortReject = reject
-      })
-    : undefined
-  const onAbort = () => {
-    cancelClone()
-    abortReject?.(callerAbortError(signal!))
-  }
-  signal?.addEventListener("abort", onAbort)
   const isJson = contentType.endsWith("/json") || contentType.endsWith("+json")
   let pendingPlaintextReason: RotationReason | null = null
 
   try {
     while (true) {
-      const result = await (aborted
-        ? Promise.race([reader.read(), deadline, aborted])
-        : Promise.race([reader.read(), deadline]))
+      const result = await Promise.race([reader.read(), deadline])
       if (result === null) {
         cancelClone()
         return isJson ? null : pendingPlaintextReason
@@ -236,10 +210,8 @@ async function inspectResponseBody(
       }
     }
   } catch {
-    if (signal?.aborted) throw callerAbortError(signal)
     return null
   } finally {
-    signal?.removeEventListener("abort", onAbort)
     if (deadlineHandle !== undefined) clearTimeout(deadlineHandle)
     try {
       reader.releaseLock()
@@ -317,7 +289,6 @@ export async function classifyResponse(
   response: Response,
   inspectionTimeoutMs: number,
   now: () => number,
-  signal?: AbortSignal,
 ): Promise<ResponseClassification | null> {
   if (response.status === 401) return { class: "auth", reason: "http_401" }
   if (response.status === 402) return { class: "auth", reason: "http_402" }
@@ -329,7 +300,7 @@ export async function classifyResponse(
   if (inspectionContentType !== "text/event-stream"
     && (inspectionContentType.startsWith("text/") || inspectionContentType.endsWith("/json")
       || inspectionContentType.endsWith("+json"))) {
-    reason = await inspectResponseBody(response, inspectionContentType, inspectionTimeoutMs, signal)
+    reason = await inspectResponseBody(response, inspectionContentType, inspectionTimeoutMs)
   }
   return fromReason(reason, response.status, response.headers.get("retry-after"), now)
 }

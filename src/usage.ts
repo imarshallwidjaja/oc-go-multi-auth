@@ -1,5 +1,4 @@
 import { USAGE_URL } from "./opencode.js"
-import { loadAccounts } from "./storage.js"
 import type { AccountRole, GoAccount } from "./types.js"
 
 export const MAX_USAGE_BODY_BYTES = 8 * 1024
@@ -44,7 +43,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function callerAbortError(signal: AbortSignal) {
+export function callerAbortError(signal: AbortSignal) {
   return signal.reason ?? new DOMException("This operation was aborted", "AbortError")
 }
 
@@ -52,7 +51,7 @@ function isAbortError(error: unknown) {
   return (error instanceof DOMException || error instanceof Error) && error.name === "AbortError"
 }
 
-function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(callerAbortError(signal))
   return new Promise((resolve, reject) => {
     const onAbort = () => {
@@ -84,11 +83,13 @@ function parseUsageWindow(value: unknown): UsageWindow | null {
   if (typeof value.percent !== "number" || !Number.isFinite(value.percent)) return null
   if (value.percent < 0 || value.percent > 100) return null
   if (typeof value.resetsAt !== "string") return null
-  if (!Number.isFinite(Date.parse(value.resetsAt))) return null
+  const reset = Date.parse(value.resetsAt)
+  if (!Number.isFinite(reset)) return null
   return {
     status: value.status,
     percent: value.percent,
-    resetsAt: value.resetsAt,
+    // Parsed date strings can contain arbitrary comments. Only expose the timestamp.
+    resetsAt: new Date(reset).toISOString(),
   }
 }
 
@@ -272,17 +273,13 @@ export async function collectAccountUsage(
   const timeoutMs = options.timeoutMs ?? USAGE_COMMAND_TIMEOUT_MS
   const rows: AccountUsageRow[] = new Array(accounts.length)
   await Promise.all(accounts.map(async (account, index) => {
-    if (!account.enabled) {
+    if (account.role === "disabled") {
       rows[index] = { kind: "disabled", index, account: { label: account.label, role: account.role } }
       return
     }
     rows[index] = await queryAccountUsage(account, index, useFetch, timeoutMs, options.signal)
   }))
   return rows
-}
-
-export function collectStoredAccountUsage(options: { fetch?: UsageFetch; timeoutMs?: number; signal?: AbortSignal } = {}) {
-  return collectAccountUsage(loadAccounts().accounts, options)
 }
 
 function formatReset(resetsAt: string) {
@@ -333,10 +330,8 @@ export function formatAggregateUsage(rows: AccountUsageRow[]) {
   const totals = leftoverTotals(rows)
   if (!totals) {
     return {
-      value: "aggregate",
       title: `Aggregate  ${NO_USAGE_DATA}`,
       message: NO_USAGE_DATA,
-      block: `Aggregate available\n${NO_USAGE_DATA}`,
     }
   }
   const windows = [
@@ -346,42 +341,30 @@ export function formatAggregateUsage(rows: AccountUsageRow[]) {
   ] as const
   const message = windows.map(([label, text]) => `   ${label.padEnd(9)}${text}`).join("\n")
   return {
-    value: "aggregate",
     title: `Aggregate  ${windows.map(([label, text]) => `${label} ${text}`).join(" \u00b7 ")}`,
     message,
-    block: `Aggregate available\n${message}`,
   }
 }
 
+/** The account's list title and the details shown when it is opened. */
 export function formatAccountRow(row: AccountUsageRow) {
   const label = accountLabel(row.account, row.index)
   const prefix = `${row.index + 1}. ${label}  [${row.account.role}]`
   if (row.kind === "disabled") {
-    return `${prefix}  disabled (not queried)`
+    const title = `${prefix}  not queried`
+    return { title, message: title }
   }
   const key = `key ${row.keyHint}`
   if (row.kind === "error") {
-    return `${prefix}  ${key}  lookup failed\n   ${row.error}`
+    return { title: `${prefix}  ${key}  lookup failed`, message: row.error.trim() }
   }
   const headline = accountHasRemaining(row.payload) ? "remaining" : "no remaining"
   const lines = [
-    `${prefix}  ${key}  ${headline}`,
     formatWindowRow("5-hour", row.payload.rolling),
     formatWindowRow("weekly", row.payload.weekly),
     formatWindowRow("monthly", row.payload.monthly),
   ]
   if (row.payload.useBalance) lines.push("   Use balance is enabled")
   if (row.payload.balanceUsd !== undefined) lines.push(`   ${formatUsd(row.payload.balanceUsd)}`)
-  return lines.join("\n")
-}
-
-export function formatUsageReport(rows: AccountUsageRow[]) {
-  if (rows.length === 0) return `OpenCode Go usage\n\n${EMPTY_USAGE_MESSAGE}`
-  const accounts = rows.map(formatAccountRow).join("\n\n")
-  return `OpenCode Go usage\n\n${formatAggregateUsage(rows).block}\n\n${accounts}`
-}
-
-export async function reportGoUsage(options: { fetch?: UsageFetch; timeoutMs?: number } = {}) {
-  const rows = await collectStoredAccountUsage(options)
-  return formatUsageReport(rows)
+  return { title: `${prefix}  ${key}  ${headline}`, message: lines.join("\n").trimStart() }
 }

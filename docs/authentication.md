@@ -8,7 +8,7 @@ How `oc-go-multi-auth` gets its keys onto OpenCode Go requests.
 
 OpenCode's Go subscription uses **API key authentication**. Each Go account comes with a unique API key from the OpenCode dashboard.
 
-The plugin keeps a pool of Go API keys in its own account file and puts one of them on each `opencode-go` request. OpenCode separately stores its own single key for the `opencode-go` provider. The plugin needs that host key to exist, because OpenCode only treats the provider as connected when it has one, but the plugin replaces it on the wire with a pool key.
+OpenCode stores the keys. Its `opencode-go` integration can hold several API-key credentials, and the plugin uses each of them as a pool account. On each `opencode-go` request the plugin replaces the credential OpenCode attached with a pool key. It keeps no key of its own and does not change which credential OpenCode has marked active.
 
 ---
 
@@ -23,63 +23,23 @@ Each key is tied to one Go subscription and its quota.
 
 ---
 
-## Adding Pool Accounts
+## Storing Keys in OpenCode
 
-Use `/go-accounts` inside OpenCode, **Add Go Account** in OpenCode 1's provider connect flow, OpenCode 2's own provider settings, or the CLI:
+Add each key to OpenCode Go as an API key in OpenCode's provider settings: OpenCode Go's account menu in the web app, or `/connect` in the TUI. The key joins the pool as a `primary` account without a restart. See [account-management.md](./account-management.md#pool-membership) for which credentials count as pool accounts.
 
-```sh
-oc-go-multi-auth add --key <key> --label "Work" --role primary
-```
-
-See [account-management.md](./account-management.md) for the full workflow, including [keys connected in OpenCode 2's provider settings](./account-management.md#keys-connected-in-opencode-2s-provider-settings). Restart OpenCode after changing the pool; the running plugin keeps the account list it loaded at startup.
+OpenCode routes Go requests only while OpenCode Go has a connection. A stored key, or a connection from an environment variable such as `OPENCODE_API_KEY`, satisfies that. When at least one stored API key has a role other than `disabled`, the plugin writes a pool key onto each request, including requests that OpenCode prepared with the environment key. With no such key, the plugin logs `rotation inactive` with the reason "no enabled OpenCode Go key credentials", and requests keep OpenCode's own credential.
 
 ---
 
-## Connecting OpenCode Go
-
-OpenCode needs one connected `opencode-go` key before it routes Go requests at all. `/go-accounts` and V2 setup fill that in only when it is missing, and never replace a key you connected yourself. **Add Go Account** is the one path that always connects its key, because choosing it is the request to connect:
-
-| Host | When | What the plugin does |
-|---|---|---|
-| OpenCode 1 | **Add Go Account** completes in OpenCode's provider connect flow | Adds the account to the pool, then returns the key to OpenCode, which stores it as the `opencode-go` key and replaces any key stored before. The previous key stays in the pool only if it was a pool account |
-| OpenCode 1 | `/go-accounts` adds an account | If `opencode-go` is not connected, stores the new key with the V1 SDK's `auth.set`. A stored key is kept. The public API reports a connection from the environment or configuration as such even when a stored key sits underneath, and it cannot show that key, so the TUI asks you to choose **Connect pool account** (replaces any stored OpenCode Go key) or **Keep current connection** (the connection is left unchanged; rotation needs a stored key and a restart) |
-| OpenCode 2 | `/go-accounts` adds an account | If `opencode-go` has no active connection, connects the new key with `integration.connect.key` |
-| OpenCode 2 | plugin setup at startup | If `opencode-go` has no active connection, connects the first eligible pool key |
-
-OpenCode 2 never connects a key when `opencode-go` has been rebound to another integration such as an OpenCode Console one; see [Credential authorization](./architecture.md#credential-authorization). The standalone CLI cannot reach the host, so it never connects anything: use `/go-accounts` or the host's own connect flow.
-
-The account is saved first. A failed connection is reported separately ("Saved …, but connecting OpenCode Go failed") with any key in the message replaced by `[redacted]`, and the pool account stays saved.
-
-You can also connect a key yourself with OpenCode's stock flow: `opencode auth login` and the **Go API key** method on OpenCode 1, or **Go Accounts** → **Add account** → **Use API key** in OpenCode 2's provider settings. On OpenCode 1 that stores one key in OpenCode and adds nothing to the pool. On OpenCode 2 the plugin also adds a newly connected key to the pool as a `primary` account unless the pool already holds it, and the server uses it after a restart; see [Keys connected in OpenCode 2's provider settings](./account-management.md#keys-connected-in-opencode-2s-provider-settings). Removing a pool account does not remove a connected host key; remove that through OpenCode's own provider settings.
-
----
-
-## OpenCode 1: The Auth Loader
-
-OpenCode 1 runs the plugin's `auth.loader` only when its auth store has a key for `opencode-go`. The loader reads the account file, selects the starting account, and returns:
-
-```ts
-return {
-  apiKey: "",
-  fetch: rotatingFetch,
-}
-```
-
-OpenCode uses the returned `fetch` for every `opencode-go` call. The rotating fetch sets `Authorization: Bearer <key>` for the current pool account and replays a cloneable request with another account when a credential or quota failure calls for it. The loader does not write to OpenCode's auth store.
-
-The auth hook lists OpenCode's stock single-key method (**Go API key**) first, so `opencode auth login` and the provider dialog keep working as they do without the plugin. **Add Go Account** follows it; see [Add Go Account](./account-management.md#add-go-account-opencode-1-provider-connect). The account file is written by that method's completion, never by the loader.
-
----
-
-## OpenCode 2: Session Hooks
+## Session Hooks
 
 OpenCode 2 keeps its stock `opencode-go` provider, model protocols, and transports. The plugin registers session hooks scoped to `opencode-go`:
 
 - `http.request` replaces the existing `Authorization: Bearer` or `x-api-key` value with the chosen pool key. Requests without a credential header are not touched.
 - `experimental.ws.handshake` does the same for a WebSocket connection's headers. A changed key makes OpenCode open a new socket.
+- `http.response`, `experimental.ws.receive`, and `retry` observe outcomes and steer OpenCode's retry; see [quota-rotation.md](./quota-rotation.md#retries-in-opencode).
 
-Both hooks write a key only after the authorization check described in [Credential authorization](./architecture.md#credential-authorization) passes: the provider must still belong to the Go integration, and the request's URL must lie under a base URL that OpenCode's current configuration gives Go.
-- `http.response`, `experimental.ws.receive`, and `retry` observe outcomes and steer OpenCode's retry; see [quota-rotation.md](./quota-rotation.md#opencode-2).
+Both credential-writing hooks write a key only after the authorization check described in [Credential authorization](./architecture.md#credential-authorization) passes: the provider must still belong to the Go integration, and the request's URL must lie under a base URL that OpenCode's current configuration gives Go.
 
 Nothing is placed in provider settings, and no provider package, model package, or transport is replaced.
 
@@ -87,27 +47,43 @@ Nothing is placed in provider settings, and no provider package, model package, 
 
 ## Troubleshooting
 
-**"No Go accounts configured"**
-→ The pool is empty. Add an account with `/go-accounts` or `oc-go-multi-auth add`.
+The plugin logs to `~/.config/opencode/oc-go-multi-auth.log`. Log entries name labels, credential ids, and reasons, never a key.
 
-**OpenCode 1: requests do not rotate after adding the first account**
-→ OpenCode 1 runs the loader only when `opencode-go` has a stored key. If `/go-accounts` reported that connecting failed or that the connection was left unchanged, connect any Go key with `opencode auth login` (or choose **Connect pool account** when `/go-accounts` asks), then restart OpenCode.
+**A key shows "Sign in required" or "Needs sign-in" in OpenCode**
+→ The provider rejected the key (HTTP 401, or a response body reporting an invalid key or failed authentication), so the plugin blocked it for the process and set its connection's status to "OpenCode Go rejected this API key. Add a new key in OpenCode's provider settings, then remove this one." OpenCode cannot change a stored credential's key. Generate a new key at [opencode.ai/auth](https://opencode.ai/auth), add it in OpenCode's provider settings (it becomes a new `primary` credential; set another role with `/go-accounts` if needed), then remove the rejected credential, which ends its block and clears its status. Afterwards check OpenCode's active credential for OpenCode Go and switch it to a `primary` key if needed: OpenCode makes a newly added key active, and removing the active key may activate a `disabled` one. See [Keys That Need Sign-In](./account-management.md#keys-that-need-sign-in).
 
-**OpenCode 2: "account rotation is inactive: OpenCode Go is bound to the … integration"**
+**Requests do not rotate**
+→ Check that the keys are API-key credentials of OpenCode Go and that their role is not `disabled`; `/go-accounts` lists every pool account. A key from an environment variable such as `OPENCODE_API_KEY` is never a pool member. A `rotation inactive` entry in the log gives the reason.
+
+**Keys show as `disabled` in `/go-accounts` although no role was set**
+→ The 1.x account import has not completed, and the log has the entry `Go credentials without a role stay disabled until the 1.x account import completes`. Until the import completes, a key without a stored role is held back, because it may be an imported overage or disabled key whose role was not saved yet. If the import keeps failing, those keys stay disabled until it succeeds. Check the import result in the log, then repair a malformed file, check the lock holder, or restore the OpenCode Go integration binding, depending on the reported cause; see [When the import keeps failing](./account-management.md#when-the-import-keeps-failing). Without a 1.x file the import completes at the first load and no key is held back.
+
+**`rotation inactive`: "OpenCode Go connections could not be listed"**
+→ Run `/go-accounts` to retry the credential read. Until it succeeds, OpenCode uses its active credential regardless of role.
+
+The plugin could not list OpenCode Go's credentials, or could not read one credential's key or stored role; the second case also logs `Go credential or role could not be read` with the credential id. Rotation pauses, and the RPC returns "Could not list OpenCode Go credentials.", so `/go-accounts` shows "Could not load OpenCode Go accounts." and `/go-usage` shows "Failed to load OpenCode Go usage." Each account's blocks, cooldowns, and needs-sign-in status are kept, and keys held back as `disabled` stay held back. The plugin reads again at the next credential change and whenever `/go-accounts` or `/go-usage` runs. While rotation is paused, an OpenCode Go request (HTTP or WebSocket handshake) also starts another read in the background, at most once every 10 seconds; the request itself goes ahead with OpenCode's own credential. Rotation resumes when a read succeeds. The plugin logs this entry once when reads start failing, not at every retry; it logs it again only after a successful read and a new failure.
+
+**`rotation inactive`: "OpenCode Go is bound to the … integration, which account rotation does not support."**
 → The provider now belongs to another integration, such as a Console one, and the plugin deliberately leaves its requests alone. Rebind `opencode-go` to the Go integration in OpenCode's configuration to use the pool; the plugin does not change that binding.
 
-**OpenCode 2: "rotation inactive: The request to … is not under a base URL configured for OpenCode Go"**
+**`rotation inactive`: "The request to … is not under a base URL configured for OpenCode Go"**
 → A request for the Go provider was headed somewhere other than the Go provider's base URL (`settings.baseURL`), the selected model's, or the selected variant's, so the plugin left the host's credential on it. This protects a request that was prepared for another gateway, for example before a rebind. It also means a plugin that reroutes Go traffic with a `model.request` hook is not supported by rotation. The message names the destination's origin only, never a path or query. If the message says the base URL "contains an unresolved `${...}` variable", the configuration value was not expanded; fix the variable. If it says no base URL is configured, set `settings.baseURL` for the provider.
 
-**OpenCode 2: plugin setup fails with "supports OpenCode 1.18.29+ (V1) and >=2.0.28 <3 (V2)"**
-→ The host is older than 2.0.28 or lacks the session hook, RPC, provider lookup, or key-connection APIs. Update OpenCode.
+**Plugin setup fails with "oc-go-multi-auth requires OpenCode >=2.6.3 <3 (…)"**
+→ The text in parentheses names the cause. `OpenCode <version>` means the host version is outside the supported range; update OpenCode. "missing plugin APIs" means the host lacks one of the plugin APIs the plugin needs, including the APIs that let plugins add and activate credentials.
 
-**OpenCode 2: a key connected in OpenCode's provider settings is not in the pool**
-→ Check `~/.config/opencode/oc-go-multi-auth.log`. `account imported` means it was added; restart the server to use it. `account import skipped` with "an account already holds this key" means the pool already had that key. Keys stored before the server started are never imported, and neither are credentials stored through a sign-in or external method. `account import unavailable` or `account import stopped` means imports are off until the server restarts. In every case you can add the key with `/go-accounts` or `oc-go-multi-auth add`.
+**OpenCode 1 logs "oc-go-multi-auth 2.x requires OpenCode 2; pin oc-go-multi-auth@1 for OpenCode 1"**
+→ Version 2 does nothing on OpenCode 1. Pin the package to `oc-go-multi-auth@1`.
 
-**New accounts or roles have no effect**
-→ Restart OpenCode. Edits are saved immediately but apply to the running plugin only after a restart. **Add Go Account** completed in the web UI or the TUI is the exception, because OpenCode reloads its server instance after the connection. `opencode auth login` runs in its own process, so a server that was already running needs a restart.
+**Accounts from 1.x are missing**
+→ Check the log. The import logs one entry per run, except when it already completed in an earlier run:
+- `legacy accounts imported`: the import completed.
+- `legacy account import found nothing to import`: the 1.x file was missing or held no accounts. The import is recorded as complete and does not run again.
+- `legacy account import postponed`: another process held `opencode-go-accounts.json.lock` for the whole two-second wait. The import runs again the next time the server loads the plugin, for example after `opencode service restart`. The entry's reason reads "the legacy account file `<path>` is locked by an OpenCode 1.x edit or another OpenCode 2 import; if you have confirmed that process has stopped, delete `<path>`.lock". A lock file older than 30 seconds is removed automatically, with a `legacy account import removed a stale lock` entry, unless the process it names is shown to be running. To check a lock yourself, follow the [lock file](./account-management.md#lock-file) steps.
+- `legacy account import unsupported`: OpenCode Go was bound to another integration. Restore the binding; the import runs again the next time the server loads the plugin, for example after `opencode service restart`.
+- `legacy account import failed`: the reason names the problem, and accounts by their 1-based position in the file. Fix a malformed account file to keep the 1.x roles. The import runs again the next time the server loads the plugin, for example after `opencode service restart`.
+- `legacy account import could not restore the active credential`: the import completed, but the credential that was active before it could not be activated again. Activate the credential you want in OpenCode's provider settings.
 
-**OpenCode 1: Add Go Account fails**
-→ The method saves the account to the pool first and then asks OpenCode to store the key. The two steps are not one transaction and nothing is rolled back, so a failure does not by itself say which step stopped. A missing key or label, or a role other than `primary` or `overage_fallback`, is rejected before anything is written. A busy or damaged account file also fails before the pool changes; `~/.config/opencode/oc-go-multi-auth.log` has an `add go account failed` entry with the reason, and [Concurrent Edits and Damaged Files](./account-management.md#concurrent-edits-and-damaged-files) explains the fix. If OpenCode fails afterward while storing the key or reloading, the account stays in the pool and the plugin's log has no entry for that failure.
-→ When the outcome is unclear, check the pool on the server with `/go-accounts` or `oc-go-multi-auth list`. If the account is listed, connect OpenCode Go with the **Go API key** method and the same key. Do not run **Add Go Account** again: each run is a separate authorization and adds a duplicate account.
+If the log says `found nothing to import` although you have a 1.x file, the file was missing or empty on the machine and user account that run the OpenCode 2 server when it first loaded 2.0.0. The import does not run again; add your keys in OpenCode's provider settings and set their roles with `/go-accounts`.
+
+Until the import completes, keys without a stored role stay `disabled`; see the entry above about keys shown as `disabled`. See [Upgrading from 1.x](./account-management.md#upgrading-from-1x).

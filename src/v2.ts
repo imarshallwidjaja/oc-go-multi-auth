@@ -1,77 +1,38 @@
-// OpenCode 2 server plugin: session hooks for rotation, the account RPC, and
-// import of Go keys connected through the host's own dialogs.
 import type { Plugin } from "@opencode/plugin"
-import {
-  AccountInputError,
-  addAccount,
-  listAccounts,
-  removeAccount,
-  setAccountRole,
-} from "./accounts.js"
+import { createRoleStore, readAccounts, summarize, type CredentialConnection, type RoleStore } from "./accounts.js"
+import { importLegacyAccounts } from "./legacy-import.js"
 import { log } from "./logger.js"
+import { PROVIDER_ID } from "./opencode.js"
+import { createAccountPool } from "./pool.js"
 import { GoAccountsRpc } from "./rpc.js"
-import type { AccountPool } from "./pool.js"
-import { initializeAccountPool } from "./runtime.js"
-import { AccountsBusyError, AccountsCorruptError } from "./storage.js"
+import { isAccountRole } from "./types.js"
+import { collectAccountUsage } from "./usage.js"
 import { baseURLOf, endpointWithin, isUnresolved, originOf, parseEndpoint } from "./destination.js"
-import { watchCredentialImports } from "./v2-import.js"
 import { createV2Transport, type Destination, type V2Transport } from "./v2-transport.js"
-import { collectStoredAccountUsage } from "./usage.js"
-
-export const PROVIDER_ID = "opencode-go"
-const SUPPORTED_RANGE = ">=2.0.28 <3"
 
 type Context = Plugin.Context
 type Registration = { dispose(): Promise<void> }
+const SUPPORTED_RANGE = ">=2.6.3 <3"
+// OpenCode cannot change a stored credential's key, so the fix is a new credential.
+const AUTH_MESSAGE = "OpenCode Go rejected this API key. Add a new key in OpenCode's provider settings, then remove this one."
+/** While listing fails, requests start another listing at most this often. */
+const HEAL_INTERVAL_MS = 10_000
 
-// OpenCode 2 can run one plugin instance per location in the same process.
-// They share one pool, so cooldowns and stickiness agree and the startup
-// snapshot is read once; the last instance to clean up disposes it.
-let shared: { pool: AccountPool; users: number } | undefined
-
-function acquirePool() {
-  if (!shared) {
-    const pool = initializeAccountPool()
-    if (!pool) return
-    shared = { pool, users: 0 }
-  }
-  const entry = shared
-  entry.users++
-  let released = false
-  return {
-    pool: entry.pool,
-    release() {
-      if (released) return
-      released = true
-      entry.users--
-      if (entry.users > 0) return
-      entry.pool.dispose()
-      if (shared === entry) shared = undefined
-    },
-  }
-}
-
-/** Distinguishes the OpenCode 1.x preview loader, which also calls setup(), from an unsupported V2 host. */
-function hostSupport(ctx: Partial<Context> & { catalog?: unknown }) {
-  if (!("app" in ctx) && !("session" in ctx) && "catalog" in ctx) return "v1-preview" as const
+function hostSupport(ctx: Context) {
   const version = ctx.app?.version
   const match = typeof version === "string" ? /^(\d+)\.(\d+)\.(\d+)/.exec(version) : null
-  // Development and snapshot builds report 0.0.0-*; only their capabilities can be checked.
+  // Development builds report 0.0.0-*; check their capabilities only.
   if (match && match[1] !== "0") {
     const [major, minor, patch] = match.slice(1).map(Number)
-    if (major !== 2 || (minor === 0 && patch < 28)) return `OpenCode ${version}` as const
+    if (major !== 2 || minor < 6 || (minor === 6 && patch < 3)) return `OpenCode ${version}`
   }
-  const capable = typeof ctx.session?.hook === "function"
-    && typeof ctx.rpc?.register === "function"
-    && typeof ctx.provider?.get === "function"
-    && typeof ctx.integration?.connection?.active === "function"
-    && typeof ctx.integration?.connect?.key === "function"
-  if (!capable) return `an OpenCode host without session hooks, RPC, provider lookup or key connections (version ${String(version)})` as const
-  return "supported" as const
-}
-
-function redact(message: string, secret: string) {
-  return secret ? message.split(secret).join("[redacted]") : message
+  const required = [
+    ctx.session?.hook, ctx.rpc?.register, ctx.provider?.get, ctx.event?.subscribe,
+    ctx.integration?.get, ctx.integration?.connection?.active, ctx.integration?.connection?.resolve,
+    ctx.integration?.connection?.status, ctx.integration?.connect?.key, ctx.credential?.activate,
+    ctx.storage?.get, ctx.storage?.set,
+  ]
+  if (required.some((method) => typeof method !== "function")) return "missing plugin APIs"
 }
 
 type ProviderInfo = Awaited<ReturnType<Context["provider"]["get"]>>["data"]
@@ -150,8 +111,8 @@ function createAuthorization(ctx: Context) {
       } else if (destination) {
         reason = await destinationReason(ctx, data, destination)
       }
-    } catch (error) {
-      reason = `OpenCode Go could not be inspected (${error instanceof Error ? error.message : String(error)}).`
+    } catch {
+      reason = "OpenCode Go could not be inspected."
     }
     if (reason !== reported) {
       reported = reason
@@ -161,84 +122,176 @@ function createAuthorization(ctx: Context) {
   }
 }
 
-type Authorization = ReturnType<typeof createAuthorization>
+// Locations share credential state and one serialized refresh queue. Provider
+// authorization and transport attribution remain local to each instance. The
+// host keeps connection statuses per location, so each needs_auth report is
+// remembered with the location (plugin context) that received it. A location
+// that cleans up is forgotten: nothing it started later touches shared state.
+function createRotation() {
+  const pool = createAccountPool()
+  const live = new Map<Context, RoleStore>()
+  let lastHeal = -Infinity
+  let connections = new Map<string, CredentialConnection>()
+  const flagged = new Map<string, Set<Context>>()
+  let writes = Promise.resolve()
+  let queued: Context | undefined
+  let running: Promise<boolean> | undefined
+  let inactive: boolean | undefined
 
-/** Connects the host's opencode-go integration once, only when it has no active connection. */
-async function activate(ctx: Context, authorization: Authorization, key: string) {
-  try {
-    const unsupported = await authorization()
-    if (unsupported) return { status: "unsupported" as const, message: unsupported }
-    if (await ctx.integration.connection.active(PROVIDER_ID)) return { status: "already_connected" as const }
-    await ctx.integration.connect.key({ integrationID: PROVIDER_ID, key })
-    return { status: "activated" as const }
-  } catch (error) {
-    const message = redact(error instanceof Error ? error.message : String(error), key)
-    log("warn", "integration activation failed", { error: message })
-    return { status: "failed" as const, message }
+  function write(ctx: Context, connection: CredentialConnection, needsAuth: boolean) {
+    // Keep a later clear behind any pending report without delaying a model request.
+    writes = writes.then(() => ctx.integration.connection.status({
+      integrationID: PROVIDER_ID, connection,
+      status: needsAuth ? { status: "needs_auth", message: AUTH_MESSAGE } : undefined,
+    })).catch(() => { log("warn", "Go connection status update failed", { id: connection.id }) })
   }
-}
 
-/** Returns the display-safe message of an expected failure; anything else propagates as an internal error. */
-function rejection(error: unknown) {
-  if (error instanceof AccountInputError || error instanceof AccountsBusyError || error instanceof AccountsCorruptError) {
-    return error.message
+  function flag(ctx: Context, id: string) {
+    const holders = flagged.get(id)
+    if (holders) holders.add(ctx)
+    else flagged.set(id, new Set([ctx]))
   }
-  throw error
-}
 
-function field(input: unknown, name: string) {
-  return typeof input === "object" && input !== null ? (input as Record<string, unknown>)[name] : undefined
-}
+  /** Reports needs_auth in `ctx`'s location, or clears it in every location that has it. */
+  function status(ctx: Context, id: string, needsAuth: boolean) {
+    const connection = connections.get(id)
+    if (!connection) return
+    if (needsAuth) {
+      flag(ctx, id)
+      write(ctx, connection, true)
+      return
+    }
+    const holders = flagged.get(id)
+    if (!holders) return
+    flagged.delete(id)
+    for (const holder of holders) write(holder, connection, false)
+  }
 
-function idOf(input: unknown) {
-  const id = field(input, "id")
-  if (typeof id !== "string" || !id) throw new AccountInputError("An account id is required.")
-  return id
-}
+  /** Hands a pending refresh to a location that is still live, if any. */
+  function requeue() {
+    queued = live.keys().next().value
+  }
 
-function registerRpc(ctx: Context, authorization: Authorization) {
-  return ctx.rpc.register(GoAccountsRpc, {
-    list: async () => ({ accounts: listAccounts() }),
-    add: async (input, context) => {
-      try {
-        const { account, count } = await addAccount({
-          apiKey: field(input, "apiKey"),
-          label: field(input, "label"),
-          role: field(input, "role"),
-        })
-        const key = String(field(input, "apiKey")).trim()
-        return { account, count, activation: await activate(ctx, authorization, key) }
-      } catch (error) {
-        return context.error("rejected", rejection(error), {})
+  async function refreshOnce(ctx: Context) {
+    let listing
+    try {
+      listing = await readAccounts(ctx, live.get(ctx)!)
+    } catch {}
+    if (pool.signal.aborted) return false
+    if (!live.has(ctx)) {
+      // The location cleaned up while it listed: its outcome, failed or not, is discarded.
+      if (!queued) requeue()
+      return false
+    }
+    if (!listing) {
+      // Reported when listing starts failing, not at every retry.
+      if (!pool.suspended) log("warn", "rotation inactive", { reason: "OpenCode Go connections could not be listed" })
+      // A failed listing cannot authorize reuse of a listed key, nor prove one was removed:
+      // stop selecting but keep every key's state and status until a listing succeeds.
+      pool.suspend()
+      return false
+    }
+    const removed = pool.reconcile(listing.accounts, listing.activeId)
+    for (const { id } of removed) status(ctx, id, false)
+    connections = listing.connections
+    for (const [id, connection] of connections) {
+      if (connection.status?.message === AUTH_MESSAGE) flag(ctx, id)
+    }
+    if (!pool.enabled && !inactive) {
+      log("warn", "rotation inactive", { reason: "no enabled OpenCode Go key credentials" })
+    }
+    inactive = !pool.enabled
+    return true
+  }
+
+  async function drain() {
+    let ok = false
+    try {
+      while (queued && !pool.signal.aborted) {
+        const ctx = queued
+        queued = undefined
+        ok = await refreshOnce(ctx)
       }
+      return ok
+    } finally {
+      running = undefined
+    }
+  }
+
+  /**
+   * Queues a listing. One requested by a location that has cleaned up, such as
+   * after a role edit it started, still runs through a live location.
+   */
+  function refresh(ctx: Context) {
+    if (live.has(ctx)) queued = ctx
+    else requeue()
+    if (!queued) return running ?? Promise.resolve(false)
+    return running ??= drain()
+  }
+
+  return {
+    pool, status, refresh,
+    get users() { return live.size },
+    join(ctx: Context, roles: RoleStore) { live.set(ctx, roles) },
+    /** Drops a location that is going away: its statuses and queued refresh are no longer its own. */
+    forget(ctx: Context) {
+      live.delete(ctx)
+      for (const [id, holders] of flagged) {
+        holders.delete(ctx)
+        if (holders.size === 0) flagged.delete(id)
+      }
+      if (queued === ctx) requeue()
+    },
+    /** While listing fails, starts another listing in the background, at most every HEAL_INTERVAL_MS. */
+    heal(ctx: Context) {
+      if (!pool.suspended || Date.now() - lastHeal < HEAL_INTERVAL_MS) return
+      lastHeal = Date.now()
+      void refresh(ctx)
+    },
+    async dispose() {
+      pool.dispose()
+      await Promise.all([running, writes])
+    },
+  }
+}
+
+type Rotation = ReturnType<typeof createRotation>
+let shared: Rotation | undefined
+
+function registerRpc(ctx: Context, rotation: Rotation, roles: RoleStore) {
+  const { pool } = rotation
+  const refresh = () => rotation.refresh(ctx)
+  const unavailable = "Could not list OpenCode Go credentials."
+  const missing = "That account no longer exists. Reopen the account list."
+  return ctx.rpc.register(GoAccountsRpc, {
+    list: async (_, context) => {
+      if (!await refresh()) return context.error("rejected", unavailable, {})
+      return { accounts: [...pool.members.values()].map((account) => summarize(account, pool.activeId)) }
     },
     setRole: async (input, context) => {
+      if (!input || typeof input !== "object" || !("id" in input) || typeof input.id !== "string"
+        || !("role" in input) || !isAccountRole(input.role)) {
+        return context.error("rejected", "Choose a Go account and a valid role.", {})
+      }
+      const { id, role } = input
+      if (!await refresh()) return context.error("rejected", unavailable, {})
+      if (!pool.members.has(id)) return context.error("rejected", missing, {})
       try {
-        return { account: await setAccountRole({ id: idOf(input) }, field(input, "role")) }
-      } catch (error) {
-        return context.error("rejected", rejection(error), {})
+        await roles.set(id, role)
+      } catch {
+        return context.error("rejected", "Could not save the account role.", {})
       }
+      // The last location may have cleaned up during the write and a new one replaced the
+      // shared pool; the role must reach whichever pool is current.
+      const current = shared ?? rotation
+      if (!await current.refresh(ctx)) return context.error("rejected", unavailable, {})
+      const account = current.pool.members.get(id)
+      if (!account) return context.error("rejected", missing, {})
+      return { account: summarize(account, current.pool.activeId) }
     },
-    remove: async (input, context) => {
-      try {
-        return { account: await removeAccount({ id: idOf(input) }) }
-      } catch (error) {
-        return context.error("rejected", rejection(error), {})
-      }
-    },
-    usage: async (_input, context) => {
-      const rows = await collectStoredAccountUsage({ signal: context.signal })
-      // Explicit copy: only display-safe fields cross the RPC boundary.
-      return {
-        rows: rows.map((row) => {
-          const account = { label: row.account.label, role: row.account.role }
-          if (row.kind === "disabled") return { kind: row.kind, index: row.index, account }
-          if (row.kind === "error") {
-            return { kind: row.kind, index: row.index, account, keyHint: row.keyHint, error: row.error }
-          }
-          return { kind: row.kind, index: row.index, account, keyHint: row.keyHint, payload: row.payload }
-        }),
-      }
+    usage: async (_, context) => {
+      if (!await refresh()) return context.error("rejected", unavailable, {})
+      return { rows: await collectAccountUsage([...pool.members.values()], { signal: context.signal }) }
     },
   })
 }
@@ -251,78 +304,75 @@ const SESSION_END_EVENTS = new Set([
   "session.deleted",
 ])
 
-/**
- * Session hooks carry no cancellation signal, so a session's pending lookups and
- * unsettled exchanges are cleaned up when the host reports its execution ended.
- */
-function watchSessionEnds(ctx: Context, transport: V2Transport, signal: AbortSignal) {
-  if (typeof ctx.event?.subscribe !== "function") return
-  void (async () => {
-    try {
-      for await (const event of ctx.event.subscribe({ signal })) {
-        if (!SESSION_END_EVENTS.has(event.type)) continue
-        const sessionID = (event as { data?: { sessionID?: unknown } }).data?.sessionID
+async function watchEvents(ctx: Context, transport: V2Transport, refresh: () => Promise<boolean>, signal: AbortSignal) {
+  try {
+    for await (const event of ctx.event.subscribe({ signal })) {
+      if (signal.aborted) break
+      if (event.type === "credential.updated" || event.type === "credential.switched") {
+        const id = event.data?.integrationID
+        if (id === PROVIDER_ID || (id === undefined && event.type === "credential.updated")) void refresh()
+      } else if (SESSION_END_EVENTS.has(event.type)) {
+        const sessionID = (event.data as { sessionID?: unknown })?.sessionID
         if (typeof sessionID === "string") transport.endSession(sessionID)
       }
-    } catch (error) {
-      if (!signal.aborted) log("warn", "session event stream failed", { error: error instanceof Error ? error.message : String(error) })
     }
-  })()
+  } catch {
+    if (!signal.aborted) log("warn", "OpenCode event stream failed")
+  }
 }
 
 export async function setupV2(ctx: Context) {
   const support = hostSupport(ctx)
-  if (support === "v1-preview") {
-    log("info", "V2 setup skipped", { reason: "OpenCode 1.x preview loader; the V1 server() entry handles rotation" })
-    return
-  }
-  if (support !== "supported") {
-    throw new Error(`oc-go-multi-auth supports OpenCode 1.18.29+ (V1) and ${SUPPORTED_RANGE} (V2), not ${support}.`)
-  }
+  if (support) throw new Error(`oc-go-multi-auth requires OpenCode ${SUPPORTED_RANGE} (${support}).`)
 
+  const rotation = shared ??= createRotation()
+  const roles = createRoleStore(ctx.storage)
+  rotation.join(ctx, roles)
+  const refresh = () => rotation.refresh(ctx)
   const registrations: Registration[] = []
-  let transport: ReturnType<typeof createV2Transport> | undefined
-  let lease: ReturnType<typeof acquirePool>
-  let stopImports: (() => Promise<void>) | undefined
-  let active = true
+  let transport: V2Transport | undefined
   const lifetime = new AbortController()
   const cleanup = async () => {
-    if (!active) return
-    active = false
+    if (lifetime.signal.aborted) return
     lifetime.abort()
     transport?.dispose()
-    await stopImports?.()
-    lease?.release()
+    rotation.forget(ctx)
+    if (rotation.users === 0) {
+      shared = undefined
+      await rotation.dispose()
+    }
     await Promise.all(registrations.map((registration) => registration.dispose()))
   }
 
   try {
     const authorization = createAuthorization(ctx)
-    registrations.push(await registerRpc(ctx, authorization))
-    // The pool snapshot is taken before the importer can append, so imports wait for a restart.
-    lease = acquirePool()
-    stopImports = await watchCredentialImports(ctx, { integrationID: PROVIDER_ID, authorize: () => authorization() })
-    if (!lease) {
-      log("warn", "rotation setup skipped", { reason: "no enabled accounts", action: "restart after adding an account" })
-      return cleanup
-    }
-    const { pool } = lease
-    const hooks = createV2Transport(pool, { authorize: async (destination) => (await authorization(destination)) === undefined })
+    // A failed or busy 1.x import leaves rotation on the host's credentials and retries at the next start.
+    await importLegacyAccounts(ctx, { roles, authorize: () => authorization() })
+    await refresh()
+    // Handlers are live once registered, so account edits wait for the import and the first listing.
+    registrations.push(await registerRpc(ctx, rotation, roles))
+    const hooks = createV2Transport(rotation.pool, {
+      authorize: async (destination) => (await authorization(destination)) === undefined,
+      onAuthStatus: (id, needsAuth) => rotation.status(ctx, id, needsAuth),
+    })
     transport = hooks
     const scope = { providerID: PROVIDER_ID }
-    registrations.push(
-      await ctx.session.hook("http.request", hooks["http.request"], scope),
-      await ctx.session.hook("http.response", hooks["http.response"], scope),
-      await ctx.session.hook("experimental.ws.handshake", hooks["experimental.ws.handshake"], scope),
-      await ctx.session.hook("experimental.ws.receive", hooks["experimental.ws.receive"], scope),
-      await ctx.session.hook("retry", hooks.retry, scope),
-    )
-    watchSessionEnds(ctx, hooks, lifetime.signal)
-    const initial = pool.firstAvailable(pool.now()) ?? pool.probeCandidate()
-    if (initial) {
-      const activation = await activate(ctx, authorization, initial.account.apiKey)
-      if (activation.status === "activated") log("info", "integration activated", { index: initial.index })
-    }
+    // A request proceeds as the pool stands; one during a listing failure also tries to recover.
+    const heal = () => rotation.heal(ctx)
+    registrations.push(await ctx.session.hook("http.request", (event) => {
+      heal()
+      return hooks["http.request"](event)
+    }, scope))
+    registrations.push(await ctx.session.hook("http.response", hooks["http.response"], scope))
+    registrations.push(await ctx.session.hook("experimental.ws.handshake", (event) => {
+      heal()
+      return hooks["experimental.ws.handshake"](event)
+    }, scope))
+    registrations.push(await ctx.session.hook("experimental.ws.receive", hooks["experimental.ws.receive"], scope))
+    registrations.push(await ctx.session.hook("retry", hooks.retry, scope))
+    void watchEvents(ctx, hooks, refresh, lifetime.signal)
+    // Catch changes between the initial listing and the first subscription read.
+    await refresh()
   } catch (error) {
     await cleanup()
     throw error

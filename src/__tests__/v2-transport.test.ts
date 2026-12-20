@@ -7,30 +7,34 @@ import type {
   SessionWebSocketHandshake,
   SessionWebSocketReceive,
 } from "@opencode/plugin/promise/session"
-import { createAccountPool, type FetchFn } from "../pool"
+import { createAccountPool, type AccountPool } from "../pool"
+import type { UsageFetch } from "../usage"
 import type { GoAccount } from "../types"
 import { createV2Transport, type Destination } from "../v2-transport"
 
 const quiet = () => {}
 const scope = { sessionID: "ses_1", agent: "build", model: { providerID: "opencode-go", id: "glm" } } as const
 
-function account(apiKey: string, role: GoAccount["role"] = "primary", enabled = true): GoAccount {
-  return { apiKey, addedAt: 1, enabled, role }
+function account(apiKey: string, role: GoAccount["role"] = "primary"): GoAccount {
+  return { id: apiKey.replace("key-", "crd_"), apiKey, role }
+}
+
+function blocked(pool: AccountPool) {
+  return [...pool.members.values()].filter((member) => member.blocked).map(({ id }) => id)
 }
 
 function setup(
   accounts: GoAccount[],
-  options: { now?: () => number; fetch?: FetchFn; lastIndex?: number; authorize?: (destination?: Destination) => Promise<boolean> } = {},
+  options: { now?: () => number; fetch?: UsageFetch; active?: string; authorize?: (destination?: Destination) => Promise<boolean> } = {},
 ) {
-  const sticky: string[] = []
-  const pool = createAccountPool(accounts, options.lastIndex ?? -1, {
+  const pool = createAccountPool({
     logger: quiet,
     now: options.now,
     fetch: options.fetch ?? (async () => { throw new Error("unexpected usage lookup") }),
-    onStickyChange: (next) => sticky.push(next.apiKey),
   })
+  pool.reconcile(accounts, options.active)
   const transport = createV2Transport(pool, { inspectionTimeoutMs: 100, authorize: options.authorize })
-  return { pool, transport, sticky }
+  return { pool, transport }
 }
 
 function httpRequest(
@@ -102,6 +106,83 @@ const invalidKey = () => new Response(JSON.stringify({ error: { code: "invalid_a
   headers: { "content-type": "application/json" },
 })
 
+describe("native account reconciliation", () => {
+  it("keeps surviving cooldowns, blocks and in-flight generations while changing roles and membership", async () => {
+    const a = account("key-a")
+    const b = account("key-b")
+    const c = account("key-c")
+    const { pool, transport } = setup([c, b, a], { now: () => 1000 })
+    const first = await begin(transport)
+    const late = await begin(transport, "title")
+    expect(bearer(first)).toBe("Bearer key-a")
+    await respond(transport, first, quota())
+    await send(transport, invalidKey())
+    const inFlight = await begin(transport)
+    expect(bearer(inFlight)).toBe("Bearer key-c")
+    pool.reconcile([{ ...b, label: "Renamed" }, account("key-d"), a, { ...c, role: "disabled" }])
+    await respond(transport, late, new Response("ok"))
+    await respond(transport, inFlight, new Response("ok"))
+    expect(pool.earliestCooldown()).toBe(31_000)
+    expect(blocked(pool)).toEqual(["crd_b"])
+    expect(bearer(await begin(transport, "primary", "ses_other"))).toBe("Bearer key-d")
+    pool.reconcile([a, b, c])
+    expect(bearer(await begin(transport))).toBe("Bearer key-c")
+  })
+
+  it("never selects a disabled member, even for a probe, or overrides the host retry for an empty pool", async () => {
+    const { pool, transport } = setup([account("key-a", "disabled")], { active: "crd_a" })
+    expect(bearer(await begin(transport))).toBe("Bearer host-key")
+    const retry = retryEvent(401)
+    await transport.retry(retry)
+    expect(retry.decision).toEqual({ retry: true, delay: 2000 })
+    pool.reconcile([account("key-a", "disabled"), account("key-b")], "crd_a")
+    await send(transport, invalidKey())
+    expect(bearer(await begin(transport))).toBe("Bearer key-b")
+  })
+
+  it("ignores late HTTP outcomes after removal, even if that id is listed again", async () => {
+    const a = account("key-a")
+    const b = account("key-b")
+    const { pool, transport } = setup([a, b])
+    const failure = await begin(transport)
+    const success = await begin(transport, "title")
+    pool.reconcile([b])
+    pool.reconcile([a, b])
+    await respond(transport, failure, invalidKey())
+    await respond(transport, success, new Response("ok"))
+    const retry = retryEvent(401)
+    await transport.retry(retry)
+    expect(retry.decision).toEqual({ retry: true, delay: 2000 })
+    expect(blocked(pool)).toEqual([])
+    expect(bearer(await begin(transport))).toBe("Bearer key-b")
+  })
+
+  it("retains the rotation block after a successful last-resort probe", async () => {
+    const a = account("key-a")
+    const { pool, transport } = setup([a])
+    await send(transport, invalidKey())
+    const probe = await send(transport, new Response("ok"))
+    expect(probe.request.headers.get("authorization")).toBe("Bearer key-a")
+    pool.reconcile([a, account("key-b")])
+    expect(bearer(await begin(transport))).toBe("Bearer key-b")
+  })
+
+  it("prefers a host switch over a late success and keeps the failover winner across label edits", async () => {
+    const a = account("key-a")
+    const b = account("key-b")
+    const { pool, transport } = setup([a, b], { active: b.id })
+    const before = await begin(transport)
+    expect(bearer(before)).toBe("Bearer key-b")
+    pool.reconcile([b, a], a.id)
+    await respond(transport, before, new Response("ok"))
+    expect(bearer(await begin(transport))).toBe("Bearer key-a")
+    await send(transport, invalidKey())
+    await send(transport, new Response("ok"))
+    pool.reconcile([a, { ...b, label: "B" }], a.id)
+    expect(pool.stickyId).toBe(b.id)
+  })
+})
+
 describe("V2 HTTP attribution", () => {
   it("replaces the existing bearer or x-api-key credential and leaves unauthenticated requests alone", async () => {
     const { transport } = setup([account("key-a")])
@@ -122,10 +203,10 @@ describe("V2 HTTP attribution", () => {
 
   it("cools a quota-limited account so the next host retry uses the next account", async () => {
     let time = 1_000
-    const { pool, transport, sticky } = setup([account("key-a"), account("key-b")], { now: () => time })
+    const { pool, transport } = setup([account("key-a"), account("key-b")], { now: () => time })
     const failed = await send(transport, quota())
     expect(failed.request.headers.get("authorization")).toBe("Bearer key-a")
-    expect(pool.state.cooldownUntil.get(0)).toBe(time + 30_000)
+    expect(pool.members.get("crd_a")?.cooldownUntil).toBe(time + 30_000)
     // The original body stays readable for the host.
     expect(await failed.response.text()).toContain("rate_limit_error")
 
@@ -135,14 +216,13 @@ describe("V2 HTTP attribution", () => {
 
     const next = await send(transport, new Response("ok"))
     expect(next.request.headers.get("authorization")).toBe("Bearer key-b")
-    expect(pool.state.activeIndex).toBe(1)
-    expect(sticky).toEqual(["key-b"])
+    expect(pool.stickyId).toBe("crd_b")
   })
 
   it("blocks an account on auth failure and vetoes retries once every account is blocked", async () => {
     const { pool, transport } = setup([account("key-a"), account("key-b")])
     await send(transport, invalidKey())
-    expect(pool.state.blocked).toEqual(new Set([0]))
+    expect(blocked(pool)).toEqual(["crd_a"])
     const first = retryEvent(401)
     await transport.retry(first)
     expect(first.decision).toEqual({ retry: true, delay: 0 })
@@ -159,7 +239,7 @@ describe("V2 HTTP attribution", () => {
     const body = JSON.stringify({ error: { message } })
     const { pool, transport } = setup([account("key-a"), account("key-b")])
     await send(transport, new Response(body, { status: 500, headers: { "content-type": "application/json" } }))
-    expect(pool.state.blocked).toEqual(new Set([0]))
+    expect(blocked(pool)).toEqual(["crd_a"])
 
     const retry = retryEvent(500, body)
     await transport.retry(retry)
@@ -172,7 +252,7 @@ describe("V2 HTTP attribution", () => {
     const body = JSON.stringify({ error: { message } })
     const { pool, transport } = setup([account("key-a"), account("key-b")])
     await send(transport, new Response(body, { status: 403, headers: { "content-type": "application/json" } }))
-    expect(pool.state.blocked).toEqual(new Set([0]))
+    expect(blocked(pool)).toEqual(["crd_a"])
 
     const retry = retryEvent(403, body)
     await transport.retry(retry)
@@ -187,8 +267,8 @@ describe("V2 HTTP attribution", () => {
       status: 429,
       headers: { "content-type": "application/json" },
     }))
-    expect(pool.state.cooldownUntil.size).toBe(0)
-    expect(pool.state.blocked.size).toBe(0)
+    expect(pool.earliestCooldown()).toBeUndefined()
+    expect(blocked(pool).length).toBe(0)
 
     for (const event of [retryEvent(429, "slow down"), retryEvent(429, JSON.stringify({ error: { type: "overloaded_error" } }))]) {
       await transport.retry(event)
@@ -208,13 +288,13 @@ describe("V2 HTTP attribution", () => {
     const event = httpRequest()
     await transport["http.request"](event)
     await transport["http.response"]({ ...scope, kind: "primary", request: new Request(event.request), response: invalidKey() } as SessionHttpResponse)
-    expect(pool.state.blocked.size).toBe(0)
+    expect(blocked(pool).length).toBe(0)
 
     const changed = httpRequest()
     await transport["http.request"](changed)
     changed.request.headers.set("authorization", "Bearer someone-else")
     await transport["http.response"]({ ...scope, kind: "primary", request: changed.request, response: invalidKey() } as SessionHttpResponse)
-    expect(pool.state.blocked.size).toBe(0)
+    expect(blocked(pool).length).toBe(0)
   })
 
   it("ignores a late success for an account whose newer attempt was penalized", async () => {
@@ -225,7 +305,7 @@ describe("V2 HTTP attribution", () => {
     await transport["http.request"](newer)
     await transport["http.response"]({ ...scope, kind: "primary", request: newer.request, response: quota() } as SessionHttpResponse)
     await transport["http.response"]({ ...scope, kind: "primary", request: older.request, response: new Response("ok") } as SessionHttpResponse)
-    expect(pool.state.cooldownUntil.has(0)).toBe(true)
+    expect(pool.members.get("crd_a")?.cooldownUntil).toBeDefined()
   })
 
   it("probes the sticky account without waiting when every account is cooling, and lets the host delay own the wait", async () => {
@@ -233,7 +313,7 @@ describe("V2 HTTP attribution", () => {
     const { pool, transport } = setup([account("key-a"), account("key-b")], { now: () => time })
     await send(transport, quota())
     await send(transport, quota())
-    expect(pool.state.cooldownUntil.size).toBe(2)
+    expect([...pool.members.values()].filter((m) => m.cooldownUntil !== undefined)).toHaveLength(2)
 
     const probe = await send(transport, new Response("ok"))
     expect(probe.request.headers.get("authorization")).toBe("Bearer key-a")
@@ -247,7 +327,7 @@ describe("V2 HTTP attribution", () => {
   })
 
   it("prefers a primary over the sticky overage account", async () => {
-    const { transport } = setup([account("key-a", "overage_fallback"), account("key-b")], { lastIndex: -1 })
+    const { transport } = setup([account("key-a", "overage_fallback"), account("key-b")], { active: "crd_a" })
     const event = httpRequest()
     await transport["http.request"](event)
     expect(event.request.headers.get("authorization")).toBe("Bearer key-b")
@@ -301,7 +381,7 @@ describe("V2 HTTP attribution", () => {
     expect(aborted).toBe(true)
 
     await send(transport, invalidKey())
-    expect(pool.state.blocked.size).toBe(0)
+    expect(blocked(pool).length).toBe(0)
   })
 })
 
@@ -313,8 +393,21 @@ describe("V2 WebSocket attribution", () => {
     return { ...scope, kind, frame: typeof frame === "string" ? frame : JSON.stringify(frame) } as SessionWebSocketReceive
   }
 
+  it("ignores a late WebSocket failure for a removed credential", async () => {
+    const { pool, transport } = setup([account("key-a")])
+    const event = handshake()
+    await transport["experimental.ws.handshake"](event)
+    expect(event.headers.Authorization).toBe("Bearer key-a")
+    pool.reconcile([account("key-b")])
+    transport["experimental.ws.receive"](receive({ type: "error", status: 401 }))
+    const retry = retryEvent(401)
+    await transport.retry(retry)
+    expect(retry.decision).toEqual({ retry: true, delay: 2000 })
+    expect(bearer(await begin(transport))).toBe("Bearer key-b")
+  })
+
   it("assigns the credential at the handshake and settles success only on the matching completed response", async () => {
-    const { pool, transport, sticky } = setup([account("key-a"), account("key-b")])
+    const { pool, transport } = setup([account("key-a"), account("key-b")])
     await send(transport, quota())
     const event = handshake()
     await transport["experimental.ws.handshake"](event)
@@ -323,25 +416,24 @@ describe("V2 WebSocket attribution", () => {
     transport["experimental.ws.receive"](receive({ type: "response.created", response: { id: "resp_1" } }))
     transport["experimental.ws.receive"](receive({ type: "response.output_text.delta", delta: "hi" }))
     transport["experimental.ws.receive"](receive({ type: "response.completed", response: { id: "resp_other" } }))
-    expect(sticky).toEqual([])
+    expect(pool.stickyId).toBe("crd_a")
 
     await transport["experimental.ws.handshake"](handshake())
     transport["experimental.ws.receive"](receive({ type: "response.created", response: { id: "resp_2" } }))
     transport["experimental.ws.receive"](receive({ type: "response.completed", response: { id: "resp_2", output: [] } }))
-    expect(sticky).toEqual(["key-b"])
-    expect(pool.state.activeIndex).toBe(1)
+    expect(pool.stickyId).toBe("crd_b")
   })
 
   it("penalizes explicit error and failed frames", async () => {
     const { pool, transport } = setup([account("key-a"), account("key-b")])
     await transport["experimental.ws.handshake"](handshake())
     transport["experimental.ws.receive"](receive({ type: "error", status: 429, error: { type: "rate_limit_error", message: "Rate limit exceeded" } }))
-    expect(pool.state.cooldownUntil.has(0)).toBe(true)
+    expect(pool.members.get("crd_a")?.cooldownUntil).toBeDefined()
 
     await transport["experimental.ws.handshake"](handshake())
     transport["experimental.ws.receive"](receive({ type: "response.created", response: { id: "resp_3" } }))
     transport["experimental.ws.receive"](receive({ type: "response.failed", response: { id: "resp_3", error: { code: "invalid_api_key", message: "bad" } } }))
-    expect(pool.state.blocked).toEqual(new Set([1]))
+    expect(blocked(pool)).toEqual(["crd_b"])
   })
 
   it("invents no penalty for malformed, incomplete or abandoned exchanges", async () => {
@@ -350,13 +442,13 @@ describe("V2 WebSocket attribution", () => {
     transport["experimental.ws.receive"](receive('{"type":"error", truncated'))
     transport["experimental.ws.receive"](receive({ type: "response.incomplete", response: { id: "resp_4" } }))
     transport["experimental.ws.receive"](receive({ type: "error", error: { type: "rate_limit_error" } }))
-    expect(pool.state.cooldownUntil.size).toBe(0)
+    expect(pool.earliestCooldown()).toBeUndefined()
 
     // Falling back to HTTP abandons the socket exchange.
     await transport["experimental.ws.handshake"](handshake())
     await transport["http.request"](httpRequest())
     transport["experimental.ws.receive"](receive({ type: "error", error: { type: "rate_limit_error" } }))
-    expect(pool.state.cooldownUntil.size).toBe(0)
+    expect(pool.earliestCooldown()).toBeUndefined()
   })
 
   it("keeps an auxiliary HTTP request from abandoning the agent loop's socket exchange", async () => {
@@ -364,7 +456,7 @@ describe("V2 WebSocket attribution", () => {
     await transport["experimental.ws.handshake"](handshake())
     await transport["http.request"](httpRequest(undefined, "title"))
     transport["experimental.ws.receive"](receive({ type: "error", error: { type: "rate_limit_error" } }))
-    expect(pool.state.cooldownUntil.has(0)).toBe(true)
+    expect(pool.members.get("crd_a")?.cooldownUntil).toBeDefined()
   })
 
   it("settles a failed frame only for the exchange's own response, and the retry sees the same classification", async () => {
@@ -379,7 +471,7 @@ describe("V2 WebSocket attribution", () => {
     const original = frame.frame
     transport["experimental.ws.receive"](frame)
     expect(frame.frame).toBe(original)
-    expect(pool.state.cooldownUntil.has(0)).toBe(true)
+    expect(pool.members.get("crd_a")?.cooldownUntil).toBeDefined()
 
     // The host reports a failed frame with no HTTP status and, by default, no retry.
     const retry = retryEvent(undefined, original, scope.sessionID, { retry: false })
@@ -401,7 +493,7 @@ describe("V2 WebSocket attribution", () => {
     transport["experimental.ws.receive"](receive(failed("r2")))
     await transport["experimental.ws.handshake"](handshake())
     transport["experimental.ws.receive"](receive(failed("r3")))
-    expect(pool.state.cooldownUntil.size).toBe(0)
+    expect(pool.earliestCooldown()).toBeUndefined()
 
     const retry = retryEvent(undefined, JSON.stringify(failed("r2")), scope.sessionID, { retry: false })
     await transport.retry(retry)
@@ -409,7 +501,7 @@ describe("V2 WebSocket attribution", () => {
   })
 
   it("reads only a plain id from an oversized frame", async () => {
-    const { pool, transport, sticky } = setup([account("key-a"), account("key-b")])
+    const { pool, transport } = setup([account("key-a"), account("key-b")])
     await send(transport, quota())
     const padding = "x".repeat(70_000)
     const big = (type: string, id: string) =>
@@ -418,13 +510,12 @@ describe("V2 WebSocket attribution", () => {
     await transport["experimental.ws.handshake"](handshake())
     transport["experimental.ws.receive"](receive(big("response.created", "resp_big")))
     transport["experimental.ws.receive"](receive(big("response.completed", "resp_big")))
-    expect(sticky).toEqual(["key-b"])
+    expect(pool.stickyId).toBe("crd_b")
 
     await transport["experimental.ws.handshake"](handshake())
     transport["experimental.ws.receive"](receive(big("response.created", 'odd"id')))
     transport["experimental.ws.receive"](receive(big("response.completed", 'odd"id')))
-    expect(pool.state.activeIndex).toBe(1)
-    expect(sticky).toEqual(["key-b"])
+    expect(pool.stickyId).toBe("crd_b")
   })
 
   for (const order of ["title first", "primary first"] as const) {
@@ -458,7 +549,7 @@ describe("V2 WebSocket attribution", () => {
     expect(first.headers).toEqual({ Authorization: "Bearer key-a" })
     await send(transport, new Response("ok"), undefined, "title")
     transport["experimental.ws.receive"](receive({ type: "error", status: 429, error: { type: "rate_limit_error", message: "Rate limit exceeded" } }))
-    expect(pool.state.cooldownUntil.size).toBe(0)
+    expect(pool.earliestCooldown()).toBeUndefined()
 
     const retry = retryEvent(429, JSON.stringify({ error: { type: "rate_limit_error" } }))
     await transport.retry(retry)
@@ -481,7 +572,7 @@ describe("V2 WebSocket attribution", () => {
     await transport["experimental.ws.handshake"](handshake())
     transport.endSession(scope.sessionID)
     transport["experimental.ws.receive"](receive({ type: "error", error: { type: "rate_limit_error" } }))
-    expect(pool.state.cooldownUntil.size).toBe(0)
+    expect(pool.earliestCooldown()).toBeUndefined()
 
     gated = true
     const late = handshake()
@@ -492,7 +583,7 @@ describe("V2 WebSocket attribution", () => {
     // The ended session gets no key and registers no exchange.
     expect(late.headers).toEqual({ Authorization: "Bearer host-key" })
     transport["experimental.ws.receive"](receive({ type: "error", status: 429, error: { type: "rate_limit_error" } }))
-    expect(pool.state.cooldownUntil.size).toBe(0)
+    expect(pool.earliestCooldown()).toBeUndefined()
   })
 })
 
@@ -506,7 +597,7 @@ describe("V2 retry attribution", () => {
     expect(title.request.headers.get("authorization")).toBe("Bearer key-a")
 
     await respond(transport, title, invalidKey())
-    expect(pool.state.blocked).toEqual(new Set([0]))
+    expect(blocked(pool)).toEqual(["crd_a"])
     await respond(transport, primary, invalidKey())
     const retry = retryEvent(401)
     await transport.retry(retry)
@@ -521,24 +612,23 @@ describe("V2 retry attribution", () => {
     await transport["http.request"](primary)
     await respond(transport, title, quota())
     await respond(transport, primary, quota())
-    expect(pool.state.cooldownUntil.get(0)).toBe(31_000)
+    expect(pool.members.get("crd_a")?.cooldownUntil).toBe(31_000)
     const retry = retryEvent(429, JSON.stringify({ error: { type: "rate_limit_error" } }))
     await transport.retry(retry)
     expect(retry.decision).toEqual({ retry: true, delay: 0 })
   })
 
   it("keeps the pool as a newer success left it but still steers the failed attempt's own retry to another account", async () => {
-    const { pool, transport, sticky } = setup([account("key-a"), account("key-b")])
+    const { pool, transport } = setup([account("key-a"), account("key-b")])
     const older = httpRequest()
     const newer = httpRequest()
     await transport["http.request"](older)
     await transport["http.request"](newer)
     await respond(transport, newer, new Response("ok"))
     await respond(transport, older, invalidKey())
-    expect(pool.state.blocked.size).toBe(0)
-    expect(pool.state.cooldownUntil.size).toBe(0)
-    expect(pool.state.activeIndex).toBe(0)
-    expect(sticky).toEqual([])
+    expect(blocked(pool).length).toBe(0)
+    expect(pool.earliestCooldown()).toBeUndefined()
+    expect(pool.stickyId).toBe("crd_a")
 
     // The agent loop's own attempt failed with key-a, whatever the pool made of it.
     const retry = retryEvent(401)
@@ -552,14 +642,14 @@ describe("V2 retry attribution", () => {
     // The first failure ends the host's retry budget without consulting the plugin.
     const first = await begin(transport)
     await respond(transport, first, invalidKey())
-    expect(pool.state.blocked).toEqual(new Set([0]))
+    expect(blocked(pool)).toEqual(["crd_a"])
 
     // key-b's lease goes stale through an auxiliary success, so the pool refuses the penalty.
     const primary = await begin(transport)
     expect(bearer(primary)).toBe("Bearer key-b")
     await send(transport, new Response("ok"), undefined, "title")
     await respond(transport, primary, invalidKey())
-    expect(pool.state.blocked).toEqual(new Set([0]))
+    expect(blocked(pool)).toEqual(["crd_a"])
 
     // key-b is the only account left and the chain just failed with it: nothing local to steer, so the host decides.
     const retry = retryEvent(401)
@@ -588,7 +678,7 @@ describe("V2 retry attribution", () => {
   it("never forces a retry for an auxiliary request's failure", async () => {
     const { pool, transport } = setup([account("key-a"), account("key-b")])
     await send(transport, invalidKey(), undefined, "title")
-    expect(pool.state.blocked).toEqual(new Set([0]))
+    expect(blocked(pool)).toEqual(["crd_a"])
     const retry = retryEvent(401)
     await transport.retry(retry)
     expect(retry.decision).toEqual({ retry: true, delay: 2_000 })
@@ -601,7 +691,7 @@ describe("V2 retry attribution", () => {
     // A tiny title request on the same account succeeds before the primary's quota failure arrives.
     await send(transport, new Response("ok"), undefined, "title")
     await respond(transport, primary, quota())
-    expect(pool.state.cooldownUntil.size).toBe(0)
+    expect(pool.earliestCooldown()).toBeUndefined()
 
     const retry = retryEvent(429, JSON.stringify({ error: { type: "rate_limit_error" } }))
     await transport.retry(retry)
@@ -644,10 +734,10 @@ describe("V2 retry attribution", () => {
     const { pool, transport } = setup([account("key-a"), account("key-b")], { now: () => 1_000 })
     const primary = await begin(transport)
     await send(transport, quota(), undefined, "title")
-    expect(pool.state.cooldownUntil.get(0)).toBe(31_000)
+    expect(pool.members.get("crd_a")?.cooldownUntil).toBe(31_000)
     // An auth failure cannot be covered by a quota cooldown, so the pool treats it as superseded.
     await respond(transport, primary, invalidKey())
-    expect(pool.state.blocked.size).toBe(0)
+    expect(blocked(pool).length).toBe(0)
 
     const retry = retryEvent(401)
     await transport.retry(retry)
@@ -685,7 +775,7 @@ describe("V2 retry attribution", () => {
     const next = await begin(transport)
     expect(bearer(next)).toBe("Bearer key-b")
     await respond(transport, next, new Response("ok"))
-    expect(pool.state.activeIndex).toBe(1)
+    expect(pool.stickyId).toBe("crd_b")
 
     // The chain is over: a later failure on key-b may use key-a again.
     const later = await begin(transport)
@@ -713,7 +803,7 @@ describe("V2 retry attribution", () => {
     const { pool, transport } = setup([account("key-a"), account("key-b")])
     await send(transport, invalidKey())
     await send(transport, invalidKey())
-    expect(pool.state.blocked).toEqual(new Set([0, 1]))
+    expect(blocked(pool)).toEqual(["crd_a", "crd_b"])
     const retry = retryEvent(401, undefined, scope.sessionID, { retry: true, delay: 2_000 })
     await transport.retry(retry)
     expect(retry.decision).toEqual({ retry: false })
@@ -750,7 +840,7 @@ describe("V2 advisory lookups", () => {
   it("tries a cooling primary once per cooldown, then lets the overage account carry the host's retries", async () => {
     let time = 0
     const lookups: string[] = []
-    const { pool, transport, sticky } = setup([account("key-a"), account("key-b", "overage_fallback")], {
+    const { pool, transport } = setup([account("key-a"), account("key-b", "overage_fallback")], {
       now: () => time,
       fetch: async (input) => {
         lookups.push(new Request(input).headers.get("authorization")!)
@@ -758,7 +848,7 @@ describe("V2 advisory lookups", () => {
       },
     })
     await send(transport, quota())
-    expect(pool.state.cooldownUntil.get(0)).toBe(30_000)
+    expect(pool.members.get("crd_a")?.cooldownUntil).toBe(30_000)
     // A new turn: the failed one's chain is over.
     transport.endSession(scope.sessionID)
 
@@ -772,7 +862,7 @@ describe("V2 advisory lookups", () => {
     const overage = await authorization(transport)
     expect(overage.request.headers.get("authorization")).toBe("Bearer key-b")
     await respond(transport, overage, new Response("ok"))
-    expect(sticky).toEqual(["key-b"])
+    expect(pool.stickyId).toBe("crd_b")
 
     // A new request while the primary still cools goes straight to the overage account.
     time = 5_000
@@ -805,7 +895,7 @@ describe("V2 advisory lookups", () => {
     )
     await send(transport, quota())
     transport.endSession(scope.sessionID)
-    const olderLease = pool.lease({ account: pool.accounts[1], index: 1 })
+    const olderLease = pool.lease(pool.members.get("crd_b")!)
 
     const event = httpRequest()
     const pending = transport["http.request"](event)
@@ -813,7 +903,7 @@ describe("V2 advisory lookups", () => {
     pool.settlePenalty(olderLease, { class: "auth", reason: "http_401" })
     answer(new Response("", { status: 500 }))
     await pending
-    expect(pool.state.blocked).toEqual(new Set([1]))
+    expect(blocked(pool)).toEqual(["crd_b"])
     expect(event.request.headers.get("authorization")).toBe("Bearer key-c")
   })
 
@@ -829,7 +919,7 @@ describe("V2 advisory lookups", () => {
     })
     await send(transport, quota())
     transport.endSession(scope.sessionID)
-    const olderLease = pool.lease({ account: pool.accounts[0], index: 0 })
+    const olderLease = pool.lease(pool.members.get("crd_a")!)
 
     const event = httpRequest()
     const pending = transport["http.request"](event)
@@ -838,6 +928,58 @@ describe("V2 advisory lookups", () => {
     answer(remaining())
     await pending
     expect(event.request.headers.get("authorization")).toBe("Bearer key-b")
+  })
+
+  it("rechecks membership and role when claiming a recovered primary after authorization", async () => {
+    for (const edit of ["remove", "disable"]) {
+      let checks = 0
+      const a = account("key-a")
+      const b = account("key-b", "overage_fallback")
+      const { pool, transport } = setup([a, b], {
+        fetch: async () => remaining(),
+        authorize: async () => {
+          if (++checks === 2) pool.reconcile(edit === "remove" ? [b] : [b, { ...a, role: "disabled" }])
+          return true
+        },
+      })
+      await send(transport, quota())
+      transport.endSession(scope.sessionID)
+      checks = 0
+      expect(bearer(await begin(transport))).toBe("Bearer key-b")
+      expect(checks).toBe(2)
+    }
+  })
+
+  it("injects nothing and claims no advisory attempt when authorization is lost during the lookup", async () => {
+    for (const transportKind of ["http", "ws"] as const) {
+      let checks = 0
+      let lookups = 0
+      const { pool, transport } = setup([account("key-a"), account("key-b", "overage_fallback")], {
+        fetch: async () => {
+          lookups++
+          return remaining()
+        },
+        // The first check passes; the one after the lookup sees the provider rebound elsewhere.
+        authorize: async () => ++checks === 1,
+      })
+      pool.settlePenalty(pool.lease(pool.members.get("crd_a")!), {
+        class: "quota", reason: "body_rate_limit", cooldownSource: "default", cooldownMs: 60_000, cooldownUntil: Date.now() + 60_000,
+      })
+      if (transportKind === "http") {
+        const event = await begin(transport)
+        expect(bearer(event)).toBe("Bearer host-key")
+        await respond(transport, event, invalidKey())
+      } else {
+        const event = { ...scope, kind: "primary", url: "wss://opencode.ai/zen/go/v1/responses", headers: { Authorization: "Bearer host-key" } } as SessionWebSocketHandshake
+        await transport["experimental.ws.handshake"](event)
+        expect(event.headers).toEqual({ Authorization: "Bearer host-key" })
+        transport["experimental.ws.receive"]({ ...scope, kind: "primary", frame: JSON.stringify({ type: "error", status: 401 }) } as SessionWebSocketReceive)
+      }
+      expect(checks).toBe(2)
+      expect(lookups).toBe(1)
+      expect(blocked(pool)).toEqual([])
+      expect([...pool.members.values()].filter((member) => member.advisoryAttempted)).toEqual([])
+    }
   })
 
   it("ends an advisory wait when the session ends, injecting nothing and leaving the shared lookup running", async () => {
@@ -859,8 +1001,8 @@ describe("V2 advisory lookups", () => {
     // The stopped attempt leaves the host's request alone and registers no lease.
     expect(bearer(event)).toBe("Bearer host-key")
     await respond(transport, event, invalidKey())
-    expect(pool.state.blocked.size).toBe(0)
-    expect(pool.advisoryAttempts().size).toBe(0)
+    expect(blocked(pool).length).toBe(0)
+    expect([...pool.members.values()].filter((m) => m.advisoryAttempted).length).toBe(0)
     expect(lookupSignal.aborted).toBe(false)
     pool.dispose()
   })
@@ -902,7 +1044,7 @@ describe("V2 advisory lookups", () => {
     })
     await send(transport, quota())
     transport.endSession(scope.sessionID)
-    olderLease = pool.lease({ account: pool.accounts[0], index: 0 })
+    olderLease = pool.lease(pool.members.get("crd_a")!)
     checks = 0
     const event = await begin(transport)
     expect(checks).toBe(2)
@@ -927,7 +1069,7 @@ describe("V2 provider ownership", () => {
     await transport["http.request"](foreign)
     expect(foreign.request.headers.get("authorization")).toBe("Bearer host-key")
     await respond(transport, foreign, invalidKey())
-    expect(pool.state.blocked.size).toBe(0)
+    expect(blocked(pool).length).toBe(0)
 
     const socket = { Authorization: "Bearer host-key" }
     await transport["experimental.ws.handshake"]({ ...scope, kind: "primary", url: "wss://gateway.example/v1", headers: socket } as SessionWebSocketHandshake)
@@ -968,7 +1110,7 @@ describe("V2 session end", () => {
     await pending
     expect(bearer(event)).toBe("Bearer host-key")
     await respond(transport, event, invalidKey())
-    expect(pool.state.blocked.size).toBe(0)
+    expect(blocked(pool).length).toBe(0)
   })
 
   it("settles the pool when a response is classified after its session ended but writes nothing to the ended chain", async () => {
@@ -990,7 +1132,7 @@ describe("V2 session end", () => {
     close()
     await pending
     // The account fact stands; the ended session's retry state does not.
-    expect(pool.state.blocked).toEqual(new Set([0]))
+    expect(blocked(pool)).toEqual(["crd_a"])
     const retry = retryEvent(401)
     await transport.retry(retry)
     expect(retry.decision).toEqual({ retry: true, delay: 2_000 })

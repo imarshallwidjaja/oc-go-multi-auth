@@ -22,21 +22,22 @@ Both workflows use Bun 1.4.2 and Node 24 on GitHub-hosted Ubuntu runners. Node 2
 
 1. Deletes `dist/`, runs `bun run build`, and runs `npm pack` once.
 2. Confirms the package name is `oc-go-multi-auth` and the version is semver.
-3. Confirms every path declared in `main`, `types`, `bin`, and `exports` is in the archive, that `LICENSE`, `README.md` and `package.json` are present, and that nothing else is: the only other files allowed are `dist/*.js` and `dist/*.d.ts`. Tests, source, and local state cannot enter the archive.
+3. Confirms every path declared in `main`, `types`, and `exports` is in the archive, that `LICENSE`, `README.md` and `package.json` are present, and that nothing else is: the only other files allowed are `dist/*.js` and `dist/*.d.ts`. Tests, source, and local state cannot enter the archive. It also confirms that `package.json` declares no `bin`, that the exports are exactly `.`, `./tui`, and `./rpc`, and that no output of retired modules (such as the 1.x CLI) is in the archive.
 4. Scans the built `dist/` files for imported packages and confirms each is declared in `dependencies` or `peerDependencies`. Installing the archive alone cannot catch an undeclared package that npm happens to hoist from another dependency.
 5. Installs that exact archive into an empty project in the system temp directory, with lifecycle scripts disabled, no checkout `node_modules`, and an isolated `HOME`. Only the package's own `dependencies` are available.
-6. Imports the root entry, `./tui`, and `./rpc` through the package `exports` map under both Node and Bun without any OpenCode package installed, checks the shape of each export, and checks that the retired `./v2/provider` export stays unpublished.
-7. Runs the installed `oc-go-multi-auth` bin with `--version`, `--help`, and `list`. The bin starts with `#!/usr/bin/env bun`, so Bun must be on `PATH`.
+6. Imports the root entry, `./tui`, and `./rpc` through the package `exports` map under both Node and Bun without any OpenCode package installed, checks the shape of each export, and checks that the retired `./v2/provider` export stays unpublished. The root's OpenCode 1 `server()` stub must return no hooks and write its upgrade warning to the plugin log once, and `GoAccountsRpc` must have exactly the methods `list`, `setRole`, and `usage`. The install must not create an `oc-go-multi-auth` executable.
 
 On success the only line on stdout is the absolute path of the tarball; progress goes to stderr.
 
-The check does not load the package inside a real OpenCode host, and it does not type-check the `.d.ts` files against the optional `@opencode-ai/plugin` and `@opencode/plugin` peers. The root and `./tui` bundles import no host package at runtime, so the host SDKs are not installed during the smoke test. The tests in `src/__tests__` exercise the entry shapes against stand-in host contexts; whether a real OpenCode release accepts the plugin needs a run inside that release.
+The check does not load the package inside a real OpenCode host, and it does not type-check the `.d.ts` files against the optional `@opencode/plugin` peer. The root and `./tui` bundles import no host package at runtime, so the host SDKs are not installed during the smoke test. The tests in `src/__tests__` exercise the entry shapes against stand-in host contexts; whether a real OpenCode release accepts the plugin needs a run inside that release.
 
 ### Local and runner validation versus a real publish
 
 The checks above, and a publish workflow dry run, prove that the repository builds and that the tarball is complete and installable. They do not prove that npm will accept a publish from the workflow. That depends on the package existing, the trusted publisher on npmjs.com matching the workflow identity, and npm exchanging the GitHub OIDC token for a publish credential. Only a successful non-dry-run publish demonstrates those, and the first one must be a new version (see [Step 3](#step-3-first-publish-through-the-workflow)).
 
-## Step 1: First publication, by hand
+## Step 1: First publication, by hand (historical)
+
+The package was bootstrapped this way with version 0.1.2. These steps are kept as a record and are needed again only to publish under a new package name.
 
 npm only lets you configure a trusted publisher for a package that already exists, and the configuration requires an account with two-factor authentication. The first version therefore has to be published manually. The workflow produces the tarball so that what you publish is exactly what CI verified.
 
@@ -58,8 +59,6 @@ npm only lets you configure a trusted publisher for a package that already exist
 An unpublished name is not a reservation. If someone else publishes `oc-go-multi-auth` first, step 5 fails with a registry error, and the package name would have to change in `package.json`, the README, this document, and the trusted publisher.
 
 Published versions are immutable. Version 0.1.2 can never be published again, so it cannot be used to test the OIDC path.
-
-After publishing, update the README: the "Source Setup" section says the package is not published yet.
 
 ## Step 2: Configure the trusted publisher
 
